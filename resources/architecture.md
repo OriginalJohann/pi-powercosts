@@ -1,0 +1,827 @@
+# pi-powercosts — Architecture Document
+
+> Local LLM power & energy cost tracker extension for the `pi` coding agent (Linux).
+> Status: design (pre-implementation). Supersedes nothing; implements `INSTRUCTIONS.md`.
+> All user-facing text, code comments, and this document are written in English.
+
+---
+
+## 1. Purpose & Scope
+
+`pi-powercosts` is a single self-contained TypeScript extension for the `pi` coding
+agent. While a local LLM session is running, it:
+
+1. Measures real-time CPU and GPU power draw (Watts) from native Linux telemetry
+   interfaces (RAPL energy counters, `hwmon` power sensors, with tool-based
+   fallbacks), **without root privileges at runtime**.
+2. Integrates power over monotonic time into cumulative energy (Wh / kWh).
+3. Prices the energy at a user-configured tariff and renders the result live in
+   the `pi` TUI footer.
+4. Exposes a `/power` slash command family (`config`, `reload`, `reset`, `status`)
+   for interactive control.
+
+**Non-goals (v1):** no network traffic of any kind, no data persistence beyond the
+config file, no Windows support, no historical time-series storage, no multi-machine
+aggregation. Everything stays on the local machine and in local memory per session.
+
+---
+
+## 2. Requirements Traceability
+
+| # | Requirement (INSTRUCTIONS.md) | Design section |
+|---|---|---|
+| R1 | CPU/GPU power telemetry via sysfs RAPL / hwmon, no root | §6 (telemetry pipeline), §6.4 (sensor sources) |
+| R2 | Fallbacks: `rocm-smi` / `nvidia-smi` if applicable | §6.4.4 |
+| R3 | Graceful degradation on unreadable/missing sensors | §12 |
+| R4 | Energy integration over monotonic timestamps (Wh/kWh) | §7 |
+| R5 | RAPL counter wrap-around handling | §6.4.1 |
+| R6 | Cost from `pricePerKwh` + currency; compact/detailed formatting | §7, §9.3 |
+| R7 | Tracking: session total + active-turn cost, config flag (default on) | §7.2, §8 |
+| R8 | Config file `~/.pi/power-cost/config.json`, auto-generated defaults | §8 |
+| R9 | Footer display coexisting with other extensions | §9 |
+| R10 | `/power config` / `reload` / `reset` / `status` commands | §10 |
+| R11 | Non-blocking polling (`fs/promises`, no event-loop stalls) | §6.2, §14 |
+| R12 | No heavy subprocess per tick when sysfs suffices | §6.4.4, §14 |
+| R13 | Footer coexistence via native API | §9.1 |
+| R14 | Backend-agnostic (Ollama, LM Studio, llama.cpp, cloud APIs) | §3.2 |
+| R15 | Architecture/sensor notes in `./resources` | this document |
+| R16 | Minimal deps, no native C++ addons, NixOS-friendly | §3.1 |
+| R17 | Lifecycle sync: init/reset/cleanup across `session_start`, `/new`, `/resume`, `/reload`, quit — no orphaned timers | §11 |
+| R18 | Unit tests with mocked sensor fixtures (math, wrap-around, tariff, config) | §13 |
+
+User decisions (2026-12-06, confirmed): config location `~/.pi/power-cost/config.json`;
+command prefix `/power`; `includeIdlePower` default `true`; `displayFormat` default
+`compact`; **both** session-total and active-turn metrics implemented, gated by a
+config flag, default `true`.
+
+---
+
+## 3. Host Environment & Constraints
+
+### 3.1 Runtime
+
+- The extension is a TypeScript module loaded into the running `pi` process via
+  `jiti` (no build step required; `import` of built-in `node:*` modules works).
+- Zero runtime npm dependencies: `node:fs` (promises API), `node:os`, `node:path`,
+  `node:child_process` (only for the optional tool-based fallback), and `performance`
+  (global in Node/Bun) are the only imports besides the pi packages.
+- No native addons ⇒ installs/runs unchanged on any Linux distribution, including
+  declarative NixOS setups (R16).
+- The extension runs with the same OS permissions as `pi` itself; it needs no
+  capabilities beyond readability of the sysfs paths it discovers (R1: no root).
+
+### 3.2 Verified pi integration surface
+
+Facts verified against the pi documentation bundled with
+`@earendil-works/pi-coding-agent` (docs: `extensions.md`; examples:
+`status-line.ts`, `custom-footer.ts`):
+
+- **Footer status:** `ctx.ui.setStatus(slot, text)` reserves a named slot in the
+  footer. Slots are keyed by extension name, so multiple footer extensions
+  coexist; other extensions can read all statuses via
+  `footerData.getExtensionStatuses()`. We use slot name **`power-cost`**.
+- **Commands:** `pi.registerCommand("power", { description, handler: (args, ctx) => ... })`
+  registers `/power`. `args` is the raw argument string after the command.
+- **User feedback:** `ctx.ui.notify(message, "info" | ...)` for non-blocking
+  notifications.
+- **Session lifecycle events:**
+  - `session_start` — `event.reason ∈ "startup" | "reload" | "new" | "resume" | "fork"`.
+  - `session_shutdown` — `event.reason ∈ "quit" | "reload" | "new" | "resume" | "fork"`.
+  - On `/new`, `/resume`, `/fork`, `/reload`: pi emits `session_shutdown` for the old
+    runtime, rebinds extensions, then emits `session_start` for the new one.
+- **Run (turn) lifecycle events:** `agent_start`, `turn_start`, `turn_end`,
+  `agent_end`, and `agent_settled`. Docs state `agent_end` is *not* a final idle
+  signal (retries/compaction/queued messages may continue) — therefore
+  **`agent_settled`** is the authoritative "run finished, pi will not continue
+  automatically" boundary.
+- **Long-lived resources rule:** docs explicitly forbid starting timers/watchers
+  from the extension factory; they must start in `session_start` and be closed in
+  an idempotent `session_shutdown` handler. Our design follows this (§11).
+
+The LLM backend (Ollama, LM Studio, llama.cpp, cloud API) only decides how busy the
+hardware is; the extension never inspects provider internals. All activity signals
+come from pi lifecycle events, which fire identically regardless of provider
+(R14).
+
+---
+
+## 4. High-Level Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ pi process (extension runtime)                                         │
+│                                                                        │
+│  index.ts  (extension factory — wires everything, owns no logic)       │
+│   │                                                                     │
+│   ├── config.ts ─────── reads/writes ~/.pi/pi-power-cost/config.json   │
+│   │        ConfigStore (atomic swap, reload, defaults-on-first-run)     │
+│   │                                                                     │
+│   ├── sensors/                                                             │
+│   │   types.ts      PowerSource, Reading, SensorStatus (contracts)      │
+│   │   discovery.ts  find CPU/GPU sources (override → auto-detect order)  │
+│   │   rapl.ts       RAPL energy-counter source (J → W deltas)           │
+│   │   hwmon.ts      hwmon power-sensor source (instant W)               │
+│   │   tool.ts       rocm-smi / nvidia-smi fallback (spawn, cache only)  │
+│   │                                                                        │
+│   ├── meter.ts      EnergyMeter: W samples → Wh/kWh, idle/active split, │
+│   │                  cost in configured currency                          │
+│   │                                                                        │
+│   ├── display.ts    footer string formatting (compact | detailed),       │
+│   │                  degradation/hidden states                           │
+│   │                                                                        │
+│   └── commands.ts   /power config|reload|reset|status                   │
+│                                                                        │
+│  event bus: session_start / session_shutdown / agent_start /            │
+│             agent_settled / turn_start / turn_end                        │
+└─────────────────────────────────────────────────────────────────────────┘
+        │  async file reads (fs/promises)         │ spawn (fallback only)
+        ▼                                        ▼
+  /sys/class/powercap/... (RAPL)          rocm-smi / nvidia-smi (opt.)
+  /sys/class/hwmon/... (powerN_input)
+```
+
+Data direction is strictly one-way: **sensors → meter → display**, with config as
+the only external input. No module reads another module's internal state; modules
+communicate through the interfaces in §5. This keeps every module independently
+unit-testable with mocked fixtures (R18).
+
+### 4.1 File layout (implementation)
+
+```
+extensions/pi-powercosts/          (repo-root package for the extension)
+├── src/
+│   ├── index.ts        # factory: register commands, subscribe events
+│   ├── config.ts       # ConfigStore: path, load, validate, defaults, write
+│   ├── meter.ts        # EnergyMeter
+│   ├── display.ts      # formatFooter(), formatStatusReport()
+│   ├── commands.ts     # /power subcommand handlers
+│   └── sensors/
+│       ├── types.ts
+│       ├── discovery.ts
+│       ├── rapl.ts
+│       ├── hwmon.ts
+│       └── tool.ts
+├── test/
+│   ├── meter.test.ts
+│   ├── rapl.test.ts
+│   ├── config.test.ts
+│   └── display.test.ts
+└── README.md
+```
+
+(Repo-level tests live in the workspace `test/` directory; see `STRUCTURE.md`. The
+`src/` layout is the installable extension shape: directory with `index.ts` entry,
+one level deep, matching pi's auto-discovery rules.)
+
+---
+
+## 5. Module Interfaces
+
+TypeScript signatures (behavior specified in later sections). All async work uses
+`node:fs/promises`; nothing ever calls the sync `fs` API on the polling path.
+
+### 5.1 `sensors/types.ts`
+
+```ts
+/** One power sample from a source, or null if the source had no data this tick. */
+export interface PowerReading {
+  /** Instantaneous power in Watts at the sampling instant. */
+  watts: number;
+  /** Monotonic timestamp of the sample (performance.now(), ms). */
+  atMs: number;
+}
+
+export type SensorSourceKind = "rapl" | "hwmon" | "tool";
+
+/**
+ * A pollable power source. Implementations:
+ *  - RaplSource (CPU package power via intel-rapl energy counters)
+ *  - HwmonPowerSource (CPU or GPU board power via hwmon powerN_* files)
+ *  - ToolPowerSource (rocm-smi / nvidia-smi, spawned only on poll)
+ *
+ * Contract:
+ *  - poll() must be non-blocking and must never throw across ticks; a failed
+ *    read yields null, and the source records a lastError for /power status.
+ *  - close() must be idempotent and safe to call multiple times.
+ */
+export interface PowerSource {
+  readonly id: string;            // stable unique id, e.g. "cpu/rapl:package"
+  readonly label: string;        // human label, e.g. "CPU (RAPL package)"
+  readonly kind: SensorSourceKind;
+  /** Path(s) or tool name behind this source — shown by /power status. */
+  readonly provenance: string;
+  poll(nowMs: number): Promise<PowerReading | null>;
+  close(): void;
+}
+
+/** Result of the discovery phase, per hardware class. */
+export interface DiscoveredSources {
+  cpu: PowerSource[];   // usually one entry (first working CPU source)
+  gpu: PowerSource[];   // zero entries when no GPU sensor is available
+  /** Warnings collected during discovery (unreadable paths, etc.). */
+  warnings: string[];
+}
+```
+
+### 5.2 `sensors/discovery.ts`
+
+```ts
+/**
+ * Discover usable power sources. Order per class:
+ *  1. explicit override from config (cpuSensorPath / gpuSensorPath) — wins if
+ *     the path is readable and plausibly numeric; otherwise the override is
+ *     kept as a source whose first poll surfaces the error (visible in /power
+ *     status), because a user who configured it should see it, not a silent
+ *     auto-detected sensor.
+ *  2. auto-detection (see §6.4.2 / §6.4.3).
+ * All probing is async (fs/promises) and bounded in time (no unbounded globs).
+ */
+export async function discoverSources(config: Config): Promise<DiscoveredSources>;
+```
+
+### 5.3 `meter.ts`
+
+```ts
+export interface IdleActiveSplit {
+  idleEnergyWh: number;    // energy attributed to idle time
+  activeEnergyWh: number;  // energy attributed to active agent runs
+}
+
+export interface MeterState {
+  energyWh: number;        // cumulative since last reset
+  energyKwh: number;      // = energyWh / 1000
+  cost: number;           // energyKwh * pricePerKwh (in config.currency units)
+  idle: IdleActiveSplit;
+  sessionDurationMs: number;   // wall time since reset (monotonic-anchored)
+  sampleCount: number;         // total integrated samples (for /power status)
+  /** Last instantaneous total power (W); null if no source produced a sample. */
+  lastTotalWatts: number | null;
+  lastSampleAgeMs: number | null; // now - lastSampleAtMs, for staleness display
+}
+
+export interface MeterOptions {
+  pricePerKwh: number;
+  /** When false, energy during idle periods is still measured but NOT added to
+   *  the reported energy/cost; see §7.2 semantics. */
+  includeIdlePower: boolean;
+}
+
+/**
+ * The single owner of energy accounting. All mutation happens in tick();
+ * reads (getState()) are always consistent snapshots (no torn state).
+ *
+ * Invariants:
+ *  - energyWh is monotonically non-decreasing between resets.
+ *  - tick() is safe to call with any cadence and from exactly one caller
+ *    (the poll loop). No other path mutates state.
+ */
+export class EnergyMeter {
+  constructor(opts: MeterOptions);
+  /** Integrate one total-power sample (Watts) since the previous tick. */
+  tick(totalWatts: number | null, nowMs: number): void;
+  /** Agent-run boundaries. startRun/endRun are idempotency-guarded:
+   *  endRun() while idle is a no-op; startRun() while active extends the run. */
+  startRun(nowMs: number): void;
+  endRun(nowMs: number): void;
+  turnStart(nowMs: number): void;   // records activeTurnStartedAtMs
+  turnEnd(nowMs: number): void;     // adds active-turn energy since turnStart
+  reset(): void;                    // zeroes everything, re-anchors timestamps
+  cloneOptions(opts: MeterOptions): void; // re-apply pricePerKwh on config reload
+  getState(): MeterState;
+  isActive(): boolean;
+}
+```
+
+### 5.4 `config.ts`
+
+```ts
+export interface Config {
+  pricePerKwh: number;
+  currency: string;
+  pollIntervalMs: number;
+  includeIdlePower: boolean;
+  trackActiveTurns: boolean;   // true = active-turn metrics on (decision §7.2)
+  displayFormat: "compact" | "detailed";
+  cpuSensorPath?: string;     // optional sysfs override
+  gpuSensorPath?: string;
+}
+
+export interface ConfigStore {
+  readonly path: string;                 // ~/.pi/pi-power-cost/config.json
+  load(): Promise<Config>;              // validates; throws ConfigError
+  loadAndGenerateIfMissing(): Promise<Config>; // writes documented defaults
+  save(cfg: Config): Promise<void>;
+}
+```
+
+### 5.5 `display.ts`
+
+```ts
+/** Footer string for one tick; "" hides our footer slot. */
+export function formatFooter(state: MeterState, cfg: Config, degraded: boolean): string;
+/** Multi-line report for /power status. */
+export function formatStatusReport(state: MeterState, cfg: Config,
+                                   discovery: DiscoveredSources,
+                                   nowMs: number): string;
+```
+
+### 5.6 `commands.ts`
+
+```ts
+/** Register /power subcommands; all handlers are (args, ctx) => Promise<void>. */
+export function registerPowerCommands(deps: {
+  meter: EnergyMeter;
+  configStore: ConfigStore;
+  config: Config;
+  discovery: DiscoveredSources;
+  ui: /* ctx.ui */ { notify: (msg: string, kind?: string) => void;
+                     setStatus: (slot: string, text: string) => void };
+  onConfigSaved: () => Promise<void>;  // re-validate meter options, notify
+  onReset: () => void;
+}): void;
+```
+
+`index.ts` wires pi events → `meter`/`display`/footer and constructs the above.
+The factory body stays below ~80 lines; it holds no business logic.
+
+---
+
+## 6. Telemetry Pipeline
+
+### 6.1 Tick loop
+
+- One `setInterval`-style loop is created **in `session_start`** and cleared in
+  `session_shutdown` (idempotent; §11). Cadence = `config.pollIntervalMs`
+  (default 1000 ms, clamped to ≥ 250 ms to protect the event loop).
+- One tick, in order:
+  1. `nowMs = performance.now()` (monotonic, never wall clock).
+  2. Poll all discovered CPU and GPU sources **in parallel**
+     (`Promise.allSettled` over `source.poll(nowMs)`); collect non-null readings.
+  3. `totalWatts = Σ watts over all readings` (0 if no source produced data).
+  4. `meter.tick(totalWatts, nowMs)`.
+  5. `ctx.ui.setStatus("power-cost", formatFooter(meter.getState(), cfg, degraded))`.
+- A tick that throws anywhere is caught at the loop level, logged to the
+  extension's internal error slot, and does not stop the loop (§12.3).
+- Overlap protection: if a tick is still in flight when the next fires (pathological
+  slow I/O), the new tick is skipped (`inFlight` flag) — never queued.
+
+### 6.2 Non-blocking guarantees (R11)
+
+- Every sysfs read is a single `fs.promises.readFile()` on a known, short path.
+  One tick issues at most ~6 such reads (2 CPU + 2 GPU worst case + re-reads on
+  retry) ≈ well under 1 ms of CPU time; no `stat`/`readdir` storms on the hot path
+  (discovery is the only place that lists directories, once at session start).
+- No `setInterval` callback does synchronous file I/O; no busy-waiting.
+- The only `spawn` is the optional tool fallback (§6.4.4), which has a 5 s timeout
+  and, once a tool source is active, is polled at **one tick in three** (cached
+  result reused for the other two) to keep spawn overhead negligible.
+
+### 6.3 Instantaneous power from samples
+
+Two sensor families exist; the source abstraction (§5.1) normalizes both to Watts:
+
+- **Energy-counter sources (RAPL):** expose cumulative µJ; power is a numeric
+  difference between successive reads (see §6.4.1).
+- **Instantaneous sources (hwmon `powerN_input`, tool output):** each read is
+  already a power value; the meter integrates it as a rectangular sample over the
+  elapsed interval since the previous tick.
+
+### 6.4 Sensor sources
+
+#### 6.4.1 RAPL (primary CPU source)
+
+- Path family: `/sys/class/powercap/intel-rapl/intel-rapl:0/` (system domain);
+  per-package files `rapl:0:0/energy_uj`, …, `rapl:0:N/energy_uj`. Discovery:
+  read `name` files, or fall back to globbing `intel-rapl:0/rapl:0:*/energy_uj`.
+- **Units:** `energy_uj` is cumulative energy in **µJ** as a decimal unsigned
+  integer (64-bit on modern kernels).
+- **Power computation per tick:**
+  `W = (E₁ - E₀) / 1000 µJ→J … (E₁ - E₀) / 1e6 µJ→J, divided by Δt seconds`,
+  i.e. `W = (ΔµJ / 1e6) / Δt`.
+- **Wrap-around / reset handling (R5):** the counter can wrap at its max value or
+  be reset by the kernel (suspend, driver reload, `/power reset`-like sysfs
+  writes from other tools). A delta is accepted iff
+  `0 ≤ ΔµJ ≤ plausibleMaxDelta`, where
+  `plausibleMaxDelta = maxWattsCeiling × 1e6 × tickIntervalMs/1000` with a
+  generous ceiling (default 2000 W, i.e. "at most 2 kW sustained"). If
+  `ΔµJ < 0` (counter went backwards ⇒ wrap/reset) or `ΔµJ > plausibleMaxDelta`
+  (counter reset to a small value, or negative Δt impossible on monotonic clock),
+  the sample for that interval is **discarded** (read recorded as `null`), the
+  previous value re-anchored to the new value, and a non-intrusive warning
+  emitted once (not per tick). No negative energy ever enters the meter.
+- Suspend resilience: on resume, the same discard-and-re-anchor logic applies
+  (huge Δt ⇒ ΔµJ small relative to Δt only if the machine truly idled with RAPL
+  frozen; otherwise the plausibility bound catches it).
+
+#### 6.4.2 CPU fallback chain (no RAPL)
+
+Ordered attempt, first working wins; each candidate is probed once at
+discovery, then polled afterwards:
+
+1. **hwmon CPU package power:** scan `/sys/class/hwmon/hwmon*/name` for
+   `cpu_thermal`, `k10temp`, `zenpower`, `coretemp`; in matching chip dirs read
+   `power*` files whose `*_label` says package/total, preferring
+   `power1_input`. These are instantaneous Watts (one decimal place).
+2. **Tool fallback** (§6.4.4, `rocm-smi` only reports GPUs; CPU is then
+   unmeasured — see §12.2 "CPU missing" degradation).
+
+If no CPU source works at all, the meter runs on GPU samples only and the footer
+shows a `cpu: ?` degradation marker (§9.2); the session still produces correct
+GPU-only energy.
+
+#### 6.4.3 GPU chain (discrete GPU / SoC iGPU)
+
+Ordered attempt, first working wins:
+
+1. **hwmon (AMD `amdgpu` / Intel `i915`):** scan `/sys/class/hwmon/hwmon*/name`
+   for `amdgpu` / `i915`; prefer `power1_average` (board/socket average), then
+   `power1_input` (board power, instantaneous Watts).
+2. **`rocm-smi`** (AMD) — parse `rocm-smi --showpower` output (Watts, per GPU).
+3. **`nvidia-smi`** (NVIDIA) — parse `nvidia-smi --query-gpu=power_readings Watt
+   fields` (instantaneous Watts).
+4. **None** ⇒ GPU contributes 0 W and `/power status` reports "no GPU sensor"
+   (not an error: laptops/SoC hosts legitimately have no discrete GPU).
+
+Multi-GPU: if a tool source reports multiple GPUs, their powers are summed into
+one `gpu/...` reading so the footer stays single-valued; `/power status` lists
+per-GPU rows. hwmon chips expose one board sensor per chip; multiple chips are
+summed identically.
+
+#### 6.4.4 Tool fallbacks (R2, R12)
+
+- Spawned via `child_process.spawn` with an **argument array** (never a shell
+  string), 5 s timeout, `stdout` capped (16 KB). Exit ≠ 0 or timeout ⇒ source
+  disabled for the session (one `notify` warning, no retry storm).
+- The discovered *availability* of a tool is checked **once** at discovery
+  (`spawn … --version`-style cheap probe with 2 s timeout); the cached
+  `which`-equivalent result gates later spawns, so a missing tool costs one
+  probe per session, not one spawn per tick.
+- Cadence: a tool source polls every 3rd tick (cached value re-emitted in
+  between), since its spawn cost dominates.
+
+#### 6.4.5 Config overrides (R1/§8)
+
+`cpuSensorPath` / `gpuSensorPath` point directly at an `energy_uj` or `powerN_*`
+file. If the file exists and reads a number, it becomes **the** source of that
+class (auto-detection is skipped for that class). If it doesn't exist/is
+unreadable, discovery continues automatically *and* the error is surfaced in
+`/power status` and one `notify` warning (never silent: the user asked for this
+path).
+
+### 6.5 Sampling & integration math (R4)
+
+- All timestamps come from `performance.now()` (monotonic; unaffected by wall
+  clock changes).
+- `Δt = nowMs - lastSampleMs` (ms), converted to hours: `Δt_h = Δt / 3_600_000`.
+- Energy per tick: `ΔE_Wh = totalWatts × Δt_h` — exactly the requirement's
+  `Σ (P(t) · Δt) / 3,600,000` (P in W, Δt in ms).
+- Rectangular (left) integration is the deliberate, spec-conformant choice; at
+  1 Hz cadence the error is bounded by `maxPower × interval` per tick (≤ ~1 Wh
+  at 1 kW for 1 s) — negligible against kWh-scale session costs, and stated in
+  `resources/` docs rather than silently corrected.
+- First tick after `reset()`/`session_start` only **anchors** (records
+  counter values / `lastSampleMs`), it contributes 0 Wh (no interval yet).
+- Suspend gaps: if `Δt` exceeds `5 × pollIntervalMs`, the machine slept through
+  it; the interval is still integrated (the machine consumed power while we
+  couldn't sample — unknown, but the *last known* power is the best estimate),
+  and `/power status` marks that tick as a "gap sample" in its diagnostics.
+
+---
+
+## 7. Energy & Cost Model
+
+### 7.1 Definitions
+
+| Symbol | Meaning | Unit |
+|---|---|---|
+| `P_total(t)` | Σ of all source wattages at tick `t` | W |
+| `Δt` | elapsed time since previous tick (`performance.now()` diff) | ms |
+| `E` | cumulative session energy = `Σ P_total(t)·Δt/3,600,000` | Wh |
+| `pricePerKwh` | user tariff | currency/kWh |
+| `C` | cumulative cost = `E/1000 × pricePerKwh` | currency |
+
+Displayed values: energy in **Wh** under 1 kWh, **kWh** (2 decimals) otherwise;
+cost with currency symbol, 2–3 significant decimals (e.g. `0.013 €`), plus the
+cent equivalent when the currency parses as a known symbol (e.g. `1.4 ct`) — the
+cent form is always available in the detailed format and `/power status`.
+
+### 7.2 Idle vs. active semantics (user decision: both, flag-gated, default on)
+
+Two orthogonal quantities, both always measured:
+
+- **Session total** — energy of every tick since session start/reset. This is the
+  number that the cost is computed from **when `includeIdlePower: true`**.
+- **Active energy** — energy accumulated only while an agent run is active,
+  i.e. between `agent_start` and `agent_settled`. `agent_settled` (not
+  `agent_end`) is the idle boundary because pi can continue a run after
+  `agent_end` (retries, compaction, queued messages) — per the verified pi
+  lifecycle docs (§3.2).
+
+Config interplay:
+
+| `includeIdlePower` | `trackActiveTurns` | Cost basis | Extra metrics shown |
+|---|---|---|---|
+| `true` (default) | `true` (default) | session total | active energy, idle energy, last-turn energy, last-turn cost |
+| `true` | `false` | session total | none |
+| `false` | `true` | active energy only | idle energy (excluded from cost), last-turn energy/cost |
+| `false` | `false` | active energy only | none |
+
+- **Last turn:** `turn_end` freezes "energy between this run's `turn_start` and
+  now" as `lastTurnEnergyWh`; the previous turn's value is shifted out (only the
+  last one is kept — spec: "Last Turn"). Turn boundaries nest inside runs; a turn
+  that spans a run boundary (abort) still finalizes at `agent_settled`.
+- **Active tracking cost is negligible:** it is pure timestamp bookkeeping in the
+  meter; the meter integrates every tick regardless — `trackActiveTurns: false`
+  merely stops the active/idle split bookkeeping and hides the extra metrics
+  (config flag gates *reporting and split bookkeeping*, not sampling).
+- **Cost display** always reflects the configured cost basis (§ table), so the
+  footer cost is consistent with whatever `includeIdlePower` says; the other
+  basis is shown in `/power status` for comparison.
+
+### 7.3 Numerical hygiene
+
+- Energy accumulates in **µWh** (`number`), never in kWh, to keep 6+ decimals
+  accurate at typical session magnitudes; conversion to kWh/Wh is display-only.
+- `Number.MAX_SAFE_INTEGER` headroom is ~10⁶ times the realistic session µWh, so
+  no overflow path exists; the design is documented, not guarded.
+
+---
+
+## 8. Configuration
+
+### 8.1 File & generation (R8)
+
+- Path: `~/.pi/pi-power-cost/config.json` (home dir from `os.homedir()`, honoring
+  `XDG_*`/`HOME` as-is; no custom env override in v1).
+- First run (file absent): the extension writes the **documented default
+  config** (JSON with comments is not valid JSON ⇒ the file is plain JSON, and
+  the same content ships as `resources/config-defaults.md` documentation; the
+  generated file additionally carries a `"_comment"` key? No — schema is
+  strict, so instead: the generated file is strict JSON, and every key's
+  meaning/defaults are documented in `README.md` + `resources/`; `notify`
+  points the user to the file path). The write is `write()` to a temp file in
+  the same directory + `rename()` (atomic), `0600` permissions.
+- Load: parse + **validate every key** (types, ranges: `pollIntervalMs` int in
+  [250, 3600000]; `pricePerKwh` ≥ 0; `currency` non-empty ≤ 8 chars;
+  `displayFormat` enum; `includeIdlePower`/`trackActiveTurns` bool; sensor
+  paths, if present, absolute). Invalid file ⇒ load falls back to **built-in
+  defaults** and one `notify` warning naming the file and the reason
+  (friendly, no stack traces — AGENTS.md §6).
+- `/power reload` and `/power config` both go through `load()`.
+
+### 8.2 Schema
+
+```jsonc
+{
+  "pricePerKwh": 0.32,          // float ≥ 0 — tariff in currency units per kWh
+  "currency": "€",              // display symbol (e.g. "€", "$", "EUR")
+  "pollIntervalMs": 1000,       // int, 250..3600000 — sensor poll cadence
+  "includeIdlePower": true,     // cost basis includes idle time (see §7.2)
+  "trackActiveTurns": true,     // report active-turn/last-turn metrics (see §7.2)
+  "displayFormat": "compact",   // "compact" | "detailed"
+  "cpuSensorPath": null,       // optional: e.g. "/sys/class/powercap/intel-rapl/intel-rapl:0/rapl:0:0/energy_uj"
+  "gpuSensorPath": null        // optional: e.g. "/sys/class/hwmon/hwmon3/power1_average"
+}
+```
+
+Defaults shown are the shipped values (user decisions §2).
+
+---
+
+## 9. UI: Footer Design
+
+### 9.1 Slot & coexistence (R13)
+
+- Single call per tick: `ctx.ui.setStatus("power-cost", text)`.
+- The slot is keyed by name ⇒ no collision with other extensions' slots; pi
+  composes all slots in the footer. We never use `ctx.ui.setFooter()`
+  (that replaces the whole footer and would clobber other extensions — the
+  `custom-footer.ts` example demonstrates exactly the API we deliberately
+  avoid).
+- Text is a **single line**, length-capped at 48 visible characters
+  (measured in cells, not bytes), truncating from the right with `…`.
+
+### 9.2 States
+
+| State | Compact example | Detailed example |
+|---|---|---|
+| Normal | `⚡ 245W \| 0.042 kWh \| 0.013 €` | `⚡ CPU 45W + GPU 200W \| 42.0 Wh \| 0.013 €` |
+| CPU missing | `⚡ 200W (gpu) \| 0.042 kWh \| 0.013 €` | `⚡ CPU ? + GPU 200W \| 42.0 Wh \| 0.013 €` |
+| GPU absent (normal on many hosts) | `⚡ 45W \| 0.004 kWh \| 0.001 €` | `⚡ CPU 45W \| 4.0 Wh \| 0.001 €` |
+| No sensors at all | `⚡ n/a` | `⚡ no sensors` |
+| Stale (>3× interval since last good sample) | `⚡ 245W (stale)` | as compact |
+
+- No sensors: discovered once, reported once via `notify` (non-intrusive,
+  phrased friendly, no technical paths in the TUI; paths go to `/power status`).
+- `ctx.ui.theme` colorization (dim for units, success/warn for ⚡) is applied
+  like `status-line.ts`; if a theme helper is unavailable at the call site,
+  plain text is used (never a rendering failure).
+
+### 9.3 Formatting rules (display.ts)
+
+- Power: integer W when ≥ 10 W, one decimal otherwise; `?` when that class
+  has no source.
+- Energy: `W`-scale Wh with 1 decimal under 100 Wh; `kWh` with 2 decimals
+  above. (Matches spec examples `42.0 Wh` / `0.042 kWh`.)
+- Cost: symbol + 3 significant decimals below 1, otherwise 2; the spec's
+  `0.013 €` and `1.4 ct` forms are both produced by one formatter
+  (cost < 1.00 currency ⇒ `X.XX€`-style with trailing zeros trimmed to 3
+  decimals; else compact 2 decimals).
+- All numbers go through one `formatNumber()` helper (locale-independent,
+  `.` decimal separator) so footer and status reports can't diverge.
+
+---
+
+## 10. Commands (R10)
+
+`pi.registerCommand("power", ...)`; `args` (string, may be empty) selects the
+subcommand. Unknown/empty args ⇒ inline usage line in the TUI (`notify`).
+
+| Command | Behavior |
+|---|---|
+| `/power` | usage + current session summary (one `notify`, no state change) |
+| `/power config` | Writes the config file if missing (documented defaults), then opens `$EDITOR` on it **detached** (spawn with `stdio: "ignore"` so pi's TUI doesn't hang waiting on the editor; `EDITOR` env, default `vi`). On pi's next tick after the user exits, the file's mtime is checked; changed ⇒ auto `reload` (see below) + `notify "config reloaded"`. No `wait` on the child: the editor may outlive the session. |
+| `/power reload` | `configStore.load()`; on success: atomic swap of live config (new `Config` object; meter re-applies `pricePerKwh`/`includeIdlePower`/`trackActiveTurns` via `cloneOptions`), re-run discovery **only if** sensor-path keys changed, `notify "reloaded"` with the new tariff. On failure: keep live config, `notify` with friendly reason. |
+| `/power reset` | `meter.reset()`; re-anchors RAPL counters and timestamps (energy 0, cost 0, duration 0); `notify "session counters reset"`. Does **not** touch config. |
+| `/power status` | Multi-line report (`formatStatusReport`), shown via `notify` (long message) — includes: config path + effective values (tariff, currency, interval, modes); per-class sensor table: source id, kind, provenance path/tool, last watts, last error; energy: session total / active / idle / last turn (µWh→Wh/kWh), cost for both bases; session duration (h m s), sample count, tick cadence, gaps count since start; warnings list. |
+
+Command handlers never block the event loop; `/power config`'s editor spawn is
+the only subprocess the command path starts, and it is fully detached.
+
+---
+
+## 11. Session Lifecycle & State Machine (R17)
+
+### 11.1 Event → action table
+
+| pi event | Action |
+|---|---|
+| factory (extension load) | `registerCommand("power", …)`; register event handlers; **start nothing**. (Docs: no background resources from factory.) |
+| `session_start` | 1. `config = await loadAndGenerateIfMissing()`. 2. `discovery = await discoverSources(config)`. 3. Build `EnergyMeter` fresh (per-session state by design; in-memory only — `/new` must start clean). 4. If warnings: one `notify`. 5. Start poll loop (idempotent `ensureLoop()`). 6. `agent_active = false`; no run in progress. |
+| `agent_start` | `meter.startRun(now)` (idempotency-guarded; counts nested/continued runs). |
+| `turn_start` | `meter.turnStart(now)`. |
+| `turn_end` | `meter.turnEnd(now)` (finalizes last-turn energy). |
+| `agent_settled` | `meter.endRun(now)` — authoritative idle boundary (§7.2); handles `event.aborted` runs identically (settle fires for aborted runs too). |
+| `session_shutdown` | **idempotent** teardown, once: clear interval (`clearInterval` on the stored handle, null-checked), `await` nothing in flight (in-flight tick finishes; its writes are harmless because the meter object is abandoned), close every `PowerSource` (`close()`), clear footer slot (`setStatus("power-cost", "")`), drop references (meter, sources, discovery, loop handle) so the rebind in `/new`/`/resume`/`/reload` starts from a clean slate. |
+
+### 11.2 Invariants (verified by tests, §13)
+
+- **I1 (no orphaned timers):** at most one loop handle exists per process;
+  created only by `session_start` teardown path; `session_shutdown` is
+  idempotent — a double event (reload edge cases) cannot double-clear or
+  crash.
+- **I2 (clean rebinding):** after `session_shutdown` + `session_start`
+  (`/new`, `/resume`, `/reload`, `/fork`), the meter state is exactly a
+  fresh session (energy 0). `/resume` intentionally does **not** restore
+  energy (in-memory only; spec scopes counters to "since session_start /
+  /new").
+- **I3 (single mutator):** only the poll loop mutates the meter outside
+  command handlers (`reset`, `cloneOptions`) and run-boundary events;
+  command handlers never race the loop because they run on the same event
+  loop (single-threaded) — no mutexes needed, documented.
+- **I4 (footer never stale-crashed):** teardown clears the slot *before*
+  nulling the meter, so no tick can render from a half-torn state.
+
+### 11.3 Abort & reload edges
+
+- `/reload` while streaming: pi emits `session_shutdown(reason:"reload")` then
+  `session_start(reason:"reload")` with a *fresh* extension runtime — the old
+  runtime's loop is cleared by its own shutdown handler; the new runtime starts
+  its own. Two loops never coexist because the old one's `clearInterval` runs
+  synchronously in shutdown before the new factory's `session_start` fires
+  (pi rebinds between the two events).
+- Esc-abort mid-turn: `agent_settled` still fires (docs: settle fires for
+  aborted runs) ⇒ the run's active energy closes correctly.
+
+---
+
+## 12. Error Handling & Resilience (R3, AGENTS.md §6)
+
+### 12.1 Principles
+
+- **User-facing text is always friendly** (no paths, no stack traces, no
+  exception types); **technical detail is kept internally** and surfaced only
+  through `/power status` (an explicit opt-in diagnostic) — this satisfies
+  "log the technical detail, show users friendly messages".
+- Every I/O failure path degrades to "sensor unavailable" rather than
+  "extension broken": the worst case is `⚡ n/a` + one warning, never a
+  crash, never a blocked event loop.
+
+### 12.2 Per-class degradation matrix
+
+| Situation | Footer | Notification | `/power status` shows |
+|---|---|---|---|
+| CPU source unreadable (e.g. RAPL perms) | GPU-only watts + `(gpu)` | one `notify` warning (friendly) | path + `EACCES/ENOENT` reason |
+| No CPU source at all | GPU watts + `(gpu)` / `cpu: ?` | one warning | "no CPU sensor detected" |
+| No GPU (common) | CPU watts, no marker | none (informational only) | "no GPU sensor (none detected)" |
+| No CPU **and** no GPU | `⚡ n/a` | one warning, suggests `/power config` sensor overrides | both "not detected" + hint text |
+| Source fails mid-session (permissions change, driver reload) | drops out of sum; marker as above | one warning (dedup'd: max 1 per class per 10 min) | last error + time |
+| Config invalid | runs on previous live config | one warning naming file path (no internals) | effective config + "file invalid, using live defaults" |
+
+### 12.3 Loop-level fault isolation
+
+- The tick body runs in `try/catch`; an error is counted (`errorCount`), the
+  tick is dropped, the loop continues. `errorCount` appears in `/power status`.
+- A source that throws is quarantined: 3 consecutive failures ⇒ source
+  disabled for the session (its `close()` runs), one warning.
+
+---
+
+## 13. Testing Strategy (R18)
+
+All tests are pure Node/Bun unit tests with **mocked sensor fixtures** — no
+live hardware, no real `/sys` access, no running pi session. They live in the
+workspace `test/` directory and target the modules directly (no extension
+runtime needed).
+
+| Test file | Covers | Fixture style |
+|---|---|---|
+| `test/meter.test.ts` | §7 integration math (Wh/kWh/cost against hand-computed values at known Δt grids); µWh accumulation precision; idle/active split for the 4 flag combinations (§7.2 table); last-turn freeze at `turn_end`/`agent_settled`; `reset()` re-anchoring; cost-basis switching via `cloneOptions` | injected fake `nowMs` sequence; no fs |
+| `test/rapl.test.ts` | §6.4.1: normal delta→W; wrap-around (counter decreases ⇒ sample dropped, re-anchor, exactly one warning); reset-to-small (ΔµJ > plausibility ⇒ same path); huge Δt (suspend gap marked, no negative/absurd energy); concurrent multi-package sum | fake file-reader function returning scripted µJ sequences |
+| `test/config.test.ts` | §8: defaults generated when file missing (written atomically, 0600); every invalid shape rejected with a named reason; overrides honored; `pricePerKwh` boundary values | tmp dir via `os.tmpdir()` **inside workspace scratchpad** (per AGENTS.md, temp files go to `scratchpad/`) |
+| `test/display.test.ts` | §9: exact spec examples (`⚡ 245W | 0.042 kWh | 0.013 €`, `⚡ CPU 45W + GPU 200W | 42.0 Wh | 0.013 €`), 48-char cap, `?`/`(stale)`/`n/a` states, number formatting boundaries (9.99/10 W, 99.9/100 Wh) | pure functions |
+
+Rules: tests import only `meter.ts`, `sensors/*` (with injected readers),
+`config.ts`, `display.ts` — never `index.ts`. A mocked `PowerSource` fixture
+(`test/fixtures/fake-source.ts`) drives scripted wattage/`null` sequences
+through the real `EnergyMeter`.
+
+---
+
+## 14. Performance & Resource Budget (R11, R12)
+
+| Item | Budget | Rationale |
+|---|---|---|
+| Per-tick sysfs reads | ≤ 6 `readFile` calls | worst case: RAPL×2 + hwmon GPU×1 + retry; one-shot cost ≪ 1 ms |
+| Per-tick CPU | ≪ 0.5 ms JS (summation + one `setStatus`) | footer render is pi's job, not ours |
+| Tool spawn cadence | 1 spawn / 3 ticks, 5 s timeout | spawn is the only heavy op; cached between |
+| Discovery (once/session) | ≤ ~30 `readFile`/`readdir` | `/sys/class/hwmon` is small; bounded |
+| Memory | < 50 KB steady (numbers + strings) | no history retained (spec: no time series) |
+| Event-loop stalls | none | everything async; overlap-safe tick skip (§6.1) |
+
+These budgets are asserted conceptually, not load-tested in v1; a manual
+verification pass (INSTRUCTIONS.md §2: user will observe the live footer during
+local LLM inference) is the acceptance check.
+
+---
+
+## 15. Security, Privacy & System Impact
+
+- **No network I/O anywhere** in the extension (telemetry is local sysfs only).
+- **No code execution from config:** the config file is parsed as JSON; sensor
+  paths are *file paths* (read as numbers), never exec'd. No `eval`, no
+  `Function()`, no dynamic `import` of user content.
+- **Editor spawn:** `$EDITOR` from env is spawned **without shell** (argv
+  array, `$EDITOR` as program, config path as sole argument) per AGENTS.md §6
+  (no shell-string construction); if `$EDITOR` is unset, default `vi` with the
+  same argv discipline.
+- **Read-only sysfs:** the extension writes nothing under `/sys`; its only file
+  write is its own config file (atomic temp+rename, 0600).
+- **NixOS compatibility:** no writes outside `$HOME`; no package installs;
+  pure Node stdlib ⇒ runs from a NixOS-installed `pi` or `pi -e` without
+  store modifications.
+- **Permissions:** needs only read access to RAPL/hwmon files. If a distro
+  gates RAPL `energy_uj` behind `powercap` group/`root` (some kernels), the
+  extension degrades per §12.2 — this is a *runtime discovery outcome*, not an
+  install prerequisite. (INSTRUCTIONS.md §4: sensor permission state on this
+  machine will be verified manually with the user before implementation.)
+
+---
+
+## 16. Explicit Non-Goals / Future Extensions (out of v1)
+
+- No persistence of session energy across `pi` restarts (could use
+  `pi.appendEntry()` session persistence later if wanted).
+- No per-model/token cost attribution (that belongs to token-accounting
+  extensions; ours is hardware-physical).
+- No time-series storage/export (CSV, etc.).
+- No systemd/daemon mode (the meter exists only while a pi session exists).
+- No ACPI `acpi_cpufreq`-style core-power estimation for CPUs without RAPL
+  (deliberately: estimation error would be invisible to users).
+
+---
+
+## 17. Assumptions & Verification Checklist
+
+Assumptions (each flagged: verify on target hardware before implementation,
+per INSTRUCTIONS.md §2/§4 — user to be informed when manual checks are needed):
+
+1. **RAPL readability:** `/sys/class/powercap/intel-rapl/*/energy_uj` is
+   world-readable on this machine (AMD: `amd_energy` may expose via
+   `intel-rapl`-compatible paths or via hwmon `zenpower` instead — the
+   discovery order in §6.4.2 already covers both).
+2. **GPU telemetry presence:** AMD `amdgpu` hwmon chip exposes
+   `power1_average`/`power1_input` under `/sys/class/hwmon/hwmonN/`.
+3. **Footer slot cap:** 48-cell cap keeps the footer on one line at 80-col
+   terminals even with other extensions' slots present.
+4. **`$EDITOR` semantics:** user's `$EDITOR` accepts `path` as a single argv
+   argument (true for vi/nvim/emacs -f/xdg-based wrappers).
+
+Manual verification checklist (run with the user, before declaring done):
+
+- [ ] `ls -l /sys/class/powercap/intel-rapl/intel-rapl:0/` (readability of `energy_uj`)
+- [ ] `cat /sys/class/hwmon/hwmon*/name` → identify CPU + GPU chips
+- [ ] read one RAPL `energy_uj` under load and idle (counter moves)
+- [ ] observe footer during a local LLM inference run (watts move with load)
+- [ ] `/power status`, `/power reset`, `/power config`, `/power reload` smoke pass
+- [ ] `/new`, `/resume`, `/reload` do not leave a running loop (watch `errorCount`/duration continuity)
