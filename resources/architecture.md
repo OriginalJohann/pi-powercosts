@@ -274,6 +274,14 @@ export interface MeterOptions {
  *  - energyWh is monotonically non-decreasing between resets.
  *  - tick() is safe to call with any cadence and from exactly one caller
  *    (the poll loop). No other path mutates state.
+ *  - tick(null) accrues NO energy (absence of data is not free energy) and
+ *    advances the clock NO further: the reference timestamp stays at the last
+ *    non-null sample. The next non-null tick(w, now) integrates Δt = now −
+ *    lastNonNullSampleMs using the NEW sample's watts (rectangle rule, same
+ *    as steady state) — i.e. a sensor gap is attributed the value measured
+ *    after the gap, never 0 W and never the stale pre-gap value.
+ *  - State can never hold NaN/Infinity: only finite, non-negative watt values
+ *    are ever integrated (guarded; asserted in tests).
  */
 export class EnergyMeter {
   constructor(opts: MeterOptions);
@@ -353,12 +361,24 @@ The factory body stays below ~80 lines; it holds no business logic.
 - One `setInterval`-style loop is created **in `session_start`** and cleared in
   `session_shutdown` (idempotent; §11). Cadence = `config.pollIntervalMs`
   (default 1000 ms, clamped to ≥ 250 ms to protect the event loop).
+- **Polling discipline (unavailable sources cost nothing):** every sensor
+  source is exactly one of {enabled, disabled}. A candidate becomes *enabled*
+  only after its discovery probe succeeded (first read OK). Every failed or
+  unreadable candidate (e.g. `EACCES` on RAPL `energy_uj` — the verified case
+  on the target host) is *disabled* and is **never placed into the poll list:
+  zero file I/O per tick for it**, no retry, one non-intrusive warning logged
+  at discovery. A disabled source can only re-enter via explicit re-discovery
+  (`/power reload`, or `onConfig` when a `cpuSensorPath`/`gpuSensorPath`
+  override appears).
 - One tick, in order:
   1. `nowMs = performance.now()` (monotonic, never wall clock).
-  2. Poll all discovered CPU and GPU sources **in parallel**
-     (`Promise.allSettled` over `source.poll(nowMs)`); collect non-null readings.
-  3. `totalWatts = Σ watts over all readings` (0 if no source produced data).
-  4. `meter.tick(totalWatts, nowMs)`.
+  2. Poll **enabled** sources only, **in parallel** (`Promise.allSettled` over
+     `source.poll(nowMs)`); collect non-null readings.
+  3. `totalWatts = Σ watts over all readings`; `null` if zero readings
+     (all-disabled, transient quarantine, or no sensors at all). `null` is
+     never `0` — absence of data must not be integrated as free energy.
+  4. `meter.tick(totalWatts, nowMs)` — `null` tick = no energy accrual (see
+     §5.3). Cost is frozen, not corrupted.
   5. `ctx.ui.setStatus("power-cost", formatFooter(meter.getState(), cfg, degraded))`.
 - A tick that throws anywhere is caught at the loop level, logged to the
   extension's internal error slot, and does not stop the loop (§12.3).
@@ -390,11 +410,22 @@ Two sensor families exist; the source abstraction (§5.1) normalizes both to Wat
 
 #### 6.4.1 RAPL (primary CPU source)
 
-- Path family: `/sys/class/powercap/intel-rapl/intel-rapl:0/` (system domain);
-  per-package files `rapl:0:0/energy_uj`, …, `rapl:0:N/energy_uj`. Discovery:
-  read `name` files, or fall back to globbing `intel-rapl:0/rapl:0:*/energy_uj`.
+- Path family (verified on target host 2026-12-06):
+  `/sys/class/powercap/intel-rapl:0/` (symlink to
+  `/devices/virtual/powercap/intel-rapl`), zones `intel-rapl:0` (system),
+  `intel-rapl:0:0` (package), `intel-rapl:0:1` (DRAM) — each a powercap entry
+  with `energy_uj` directly inside it (mainline layout).
+  Discovery: glob `/sys/class/powercap/intel-rapl:*/energy_uj` (matches all
+  zone entries in that layout);
+  a file that is found but unreadable (`EACCES`) still counts as "source
+  found" for the warning text, then the source is disabled per §6.1.
 - **Units:** `energy_uj` is cumulative energy in **µJ** as a decimal unsigned
   integer (64-bit on modern kernels).
+- **Permissions (verified on target host, 2026-12-06):** `energy_uj` is
+  `0400 root:root` ⇒ unreadable without root. This is the expected runtime
+  condition on hosts without a `powercap` group; the §12.2
+  "CPU source unreadable" degradation is the default, not the exception.
+  See `sensor-discovery-notes.md`.
 - **Power computation per tick:**
   `W = (E₁ - E₀) / 1000 µJ→J … (E₁ - E₀) / 1e6 µJ→J, divided by Δt seconds`,
   i.e. `W = (ΔµJ / 1e6) / Δt`.
@@ -419,11 +450,18 @@ Ordered attempt, first working wins; each candidate is probed once at
 discovery, then polled afterwards:
 
 1. **hwmon CPU package power:** scan `/sys/class/hwmon/hwmon*/name` for
-   `cpu_thermal`, `k10temp`, `zenpower`, `coretemp`; in matching chip dirs read
-   `power*` files whose `*_label` says package/total, preferring
-   `power1_input`. These are instantaneous Watts (one decimal place).
+   `cpu_thermal`, `k10temp`, `zenpower`; in matching chip dirs read `power*`
+   files whose `*_label` says package/total, preferring `power1_input`.
+   Values are in **100 mW** units ⇒ Watts = value / 100000. `coretemp` is
+   **excluded**: verified on the target host (2026-12-06) that its `power`
+   entry is a directory (I/O write register interface), not a power value —
+   coretemp is temperature-only there.
 2. **Tool fallback** (§6.4.4, `rocm-smi` only reports GPUs; CPU is then
    unmeasured — see §12.2 "CPU missing" degradation).
+
+   *Verified consequence (target host 2026-12-06):* with RAPL unreadable and
+   only coretemp present, this chain yields no CPU source ⇒ the footer runs
+   GPU-only with the `(gpu)` marker until RAPL permissions are granted.
 
 If no CPU source works at all, the meter runs on GPU samples only and the footer
 shows a `cpu: ?` degradation marker (§9.2); the session still produces correct
@@ -435,7 +473,11 @@ Ordered attempt, first working wins:
 
 1. **hwmon (AMD `amdgpu` / Intel `i915`):** scan `/sys/class/hwmon/hwmon*/name`
    for `amdgpu` / `i915`; prefer `power1_average` (board/socket average), then
-   `power1_input` (board power, instantaneous Watts).
+   `power1_input`. Units are **100 mW** ⇒ Watts = value / 100000.
+   *Verified on target host (2026-12-06):* `amdgpu` chip at `hwmon2` exposes
+   `power1_average` (label `PPT`) + `power1_cap*` only — **no `power1_input`** —
+   so `power1_average` is the sensor; readings tracked load live in the range
+   10 W ↔ 241 W against a 245 W `power1_cap`.
 2. **`rocm-smi`** (AMD) — parse `rocm-smi --showpower` output (Watts, per GPU).
 3. **`nvidia-smi`** (NVIDIA) — parse `nvidia-smi --query-gpu=power_readings Watt
    fields` (instantaneous Watts).
@@ -740,11 +782,15 @@ runtime needed).
 | `test/rapl.test.ts` | §6.4.1: normal delta→W; wrap-around (counter decreases ⇒ sample dropped, re-anchor, exactly one warning); reset-to-small (ΔµJ > plausibility ⇒ same path); huge Δt (suspend gap marked, no negative/absurd energy); concurrent multi-package sum | fake file-reader function returning scripted µJ sequences |
 | `test/config.test.ts` | §8: defaults generated when file missing (written atomically, 0600); every invalid shape rejected with a named reason; overrides honored; `pricePerKwh` boundary values | tmp dir via `os.tmpdir()` **inside workspace scratchpad** (per AGENTS.md, temp files go to `scratchpad/`) |
 | `test/display.test.ts` | §9: exact spec examples (`⚡ 245W | 0.042 kWh | 0.013 €`, `⚡ CPU 45W + GPU 200W | 42.0 Wh | 0.013 €`), 48-char cap, `?`/`(stale)`/`n/a` states, number formatting boundaries (9.99/10 W, 99.9/100 Wh) | pure functions |
+| `test/polling.test.ts` | §6.1 polling discipline: a source whose discovery probe throws (e.g. `EACCES`) is disabled and `poll()` is **never** called on it afterwards (call-count assertion — zero file I/O per tick); a disabled source is not re-enabled except via `onConfig`/`/power reload` re-discovery; `meter.tick(null)` over a multi-tick gap accrues exactly 0 energy and re-anchors the clock (next non-null sample integrates Δt to the last non-null sample); a permanently source-less meter reports `totalWh = 0`, cost 0, `lastTotalWatts = null` and renders `n/a` — never NaN/Infinity | fake reader that counts `poll()` invocations; scripted `null`/watts sequences |
 
 Rules: tests import only `meter.ts`, `sensors/*` (with injected readers),
 `config.ts`, `display.ts` — never `index.ts`. A mocked `PowerSource` fixture
 (`test/fixtures/fake-source.ts`) drives scripted wattage/`null` sequences
-through the real `EnergyMeter`.
+through the real `EnergyMeter`. The fixture also **counts** `poll()`
+invocations so tests can assert that disabled/unavailable sources receive
+zero polls (the user requirement: no unnecessary polling of unavailable
+sensors).
 
 ---
 
@@ -806,12 +852,14 @@ local LLM inference) is the acceptance check.
 Assumptions (each flagged: verify on target hardware before implementation,
 per INSTRUCTIONS.md §2/§4 — user to be informed when manual checks are needed):
 
-1. **RAPL readability:** `/sys/class/powercap/intel-rapl/*/energy_uj` is
-   world-readable on this machine (AMD: `amd_energy` may expose via
-   `intel-rapl`-compatible paths or via hwmon `zenpower` instead — the
-   discovery order in §6.4.2 already covers both).
-2. **GPU telemetry presence:** AMD `amdgpu` hwmon chip exposes
-   `power1_average`/`power1_input` under `/sys/class/hwmon/hwmonN/`.
+1. **RAPL readability:** ❌ *verified false on 2026-12-06* — `energy_uj` is
+   `0400 root:root` on the target host (Intel i5-12600; `intel-rapl:0` +
+   zones `:0:0` package / `:0:1` DRAM exist but root-only). CPU power is
+   therefore root-gated until the user changes permissions (see
+   `sensor-discovery-notes.md` §6).
+2. **GPU telemetry presence:** ✔ *verified 2026-12-06* — `amdgpu` hwmon chip
+   (`hwmon2`) exposes `power1_average` (100 mW units, label `PPT`, PPT cap
+   245 W), world-readable, load-responsive. No `power1_input` file.
 3. **Footer slot cap:** 48-cell cap keeps the footer on one line at 80-col
    terminals even with other extensions' slots present.
 4. **`$EDITOR` semantics:** user's `$EDITOR` accepts `path` as a single argv
@@ -819,9 +867,14 @@ per INSTRUCTIONS.md §2/§4 — user to be informed when manual checks are neede
 
 Manual verification checklist (run with the user, before declaring done):
 
-- [ ] `ls -l /sys/class/powercap/intel-rapl/intel-rapl:0/` (readability of `energy_uj`)
-- [ ] `cat /sys/class/hwmon/hwmon*/name` → identify CPU + GPU chips
-- [ ] read one RAPL `energy_uj` under load and idle (counter moves)
+- [x] `ls -l /sys/class/powercap/intel-rapl/intel-rapl:0/` (readability of `energy_uj`)
+      → ❌ `0400 root:root`, user unreadable (2026-12-06)
+- [x] `cat /sys/class/hwmon/hwmon*/name` → identify CPU + GPU chips
+      → `amdgpu` (hwmon2), `coretemp` temp-only (hwmon4) (2026-12-06)
+- [x] read one RAPL `energy_uj` under load and idle (counter moves)
+      → GPU counter verified under `stress` load (10 W ↔ 241 W);
+      RAPL itself untestable without root (open decision in
+      `sensor-discovery-notes.md` §6)
 - [ ] observe footer during a local LLM inference run (watts move with load)
 - [ ] `/power status`, `/power reset`, `/power config`, `/power reload` smoke pass
 - [ ] `/new`, `/resume`, `/reload` do not leave a running loop (watch `errorCount`/duration continuity)

@@ -25,7 +25,8 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 
 | Path | Purpose |
 |---|---|
-| `resources/architecture.md` | Detailed architecture for `INSTRUCTIONS.md` requirements: sensor pipeline (RAPL/hwmon/tools), energy/cost model, config schema, footer & `/power` command design, lifecycle state machine, error handling, testing strategy |
+| `resources/architecture.md` | Detailed architecture for `INSTRUCTIONS.md` requirements: sensor pipeline (RAPL/hwmon/tools), energy/cost model, config schema, footer & `/power` command design, lifecycle state machine, error handling, testing strategy. §6/§17 updated with 2026-12-06 live hardware verification |
+| `resources/sensor-discovery-notes.md` | Live hardware sensor discovery results for host `flixos` (RAPL perms, hwmon chips, GPU load response) + open RAPL-permission decision |
 | `plans/architecture_doc_2026-12-06_07-08.md` | Plan + decisions log for the architecture document task |
 
 ## Future (planned, not yet created)
