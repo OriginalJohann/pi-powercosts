@@ -35,4 +35,4 @@ Status: done; follow-up task (hardware checklist) in progress — see below
 - [x] Wrote `resources/sensor-discovery-notes.md`; updated `architecture.md` §6.4 + §17 with verified facts
 - [x] User decision (2026-12-06): **Option A — keep CPU displayed as `?`**, no system changes. Consequence codified in `architecture.md` §6.1: unavailable sources are *disabled* at discovery and **never polled** (zero file I/O per tick, no retry, single warning); `meter.tick(null)` accrues no energy and can never corrupt state (§5.3 invariants); new test file `test/polling.test.ts` asserts exactly this behavior.
 - [ ] Remaining checklist items (footer + `/power` smoke pass, lifecycle cleanup) → after implementation
-- [ ] Commit + push
+- [x] Commit + push (2026-12-06)

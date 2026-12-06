@@ -3,3 +3,7 @@ scratchpad/*
 node_modules/
 pi_shell.nix
 vscode_shell.nix
+
+# Nix build artifacts (ad-hoc nix build/shell runs)
+result
+result-*
