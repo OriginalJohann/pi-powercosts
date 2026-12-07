@@ -178,3 +178,45 @@ test("status report: well-formed, contains paths and values", () => {
   assert.ok(!report.includes("null"));
   assert.ok(!report.includes("NaN"));
 });
+
+test("F5: per-class \"not detected\" lines replace the generic one", () => {
+  const m = meterAtSpecExample();
+  const state = m.getState(102 * 1000);
+  const cpu = new FakeSource({ sensorClass: "cpu", script: [45] });
+  const gpu = new FakeSource({ sensorClass: "gpu", script: [200] });
+  const both: DiscoveredSources = { cpu: [cpu], gpu: [gpu], warnings: [] };
+  const none: DiscoveredSources = { cpu: [], gpu: [], warnings: [] };
+  const cpuOnly: DiscoveredSources = { cpu: [cpu], gpu: [], warnings: [] };
+
+  const bothReport = formatStatusReport(state, cfg, both, 102 * 1000, "/x");
+  assert.ok(!bothReport.includes("no CPU sensor detected"));
+  assert.ok(!bothReport.includes("no GPU sensor detected"));
+
+  const noneReport = formatStatusReport(state, cfg, none, 102 * 1000, "/x");
+  assert.ok(noneReport.includes("no CPU sensor detected"));
+  assert.ok(noneReport.includes("no GPU sensor detected"));
+  assert.ok(!noneReport.includes("none detected")); // generic line dropped
+
+  const cpuOnlyReport = formatStatusReport(state, cfg, cpuOnly, 102 * 1000, "/x");
+  assert.equal(
+    cpuOnlyReport.match(/no GPU sensor detected/g)?.length ?? 0,
+    1,
+  );
+  assert.ok(!cpuOnlyReport.includes("no CPU sensor detected"));
+});
+
+test("status report: live loop interval shown when it differs from config (F7)", () => {
+  const m = meterAtSpecExample();
+  const discovery: DiscoveredSources = { cpu: [], gpu: [], warnings: [] };
+  const state = m.getState(102 * 1000);
+  // Configured 1000 ms but the loop actually runs at 250 ms (clamp).
+  const diff = formatStatusReport(state, cfg, discovery, 102 * 1000, "/fake/config.json", 250);
+  assert.ok(diff.includes("poll 1000 ms (live loop 250 ms)"));
+  // Equal to config ⇒ no annotation (config IS the truth).
+  const same = formatStatusReport(state, cfg, discovery, 102 * 1000, "/fake/config.json", cfg.pollIntervalMs);
+  assert.ok(same.includes(`poll ${cfg.pollIntervalMs} ms,`));
+  assert.ok(!same.includes("live loop"));
+  // No loop yet (null) ⇒ plain configured value.
+  const none = formatStatusReport(state, cfg, discovery, 102 * 1000, "/fake/config.json", null);
+  assert.ok(!none.includes("live loop"));
+});

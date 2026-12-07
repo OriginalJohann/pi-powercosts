@@ -132,30 +132,42 @@ function sourceRow(src: PowerSource): string {
   return `  ${src.label} [${src.kind}] ${src.provenance} — ${last}${err}`;
 }
 
-/** Multi-line report for `/power status` (architecture §10). */
+/**
+ * Multi-line report for `/power status` (architecture §10).
+ * `liveIntervalMs` (the ACTUAL loop cadence the seam runs; null = no
+ * loop yet) is shown when it differs from the configured value — status
+ * reports the truth, not the config file (finding F7).
+ */
 export function formatStatusReport(
   state: MeterState,
   cfg: Config,
   discovery: DiscoveredSources,
   nowMs: number,
   configPath: string,
+  liveIntervalMs: number | null = null,
 ): string {
   const lines: string[] = [];
   lines.push("pi-powercosts status");
   lines.push(`  config: ${configPath}`);
+  const live =
+    liveIntervalMs !== null && liveIntervalMs !== cfg.pollIntervalMs
+      ? ` (live loop ${liveIntervalMs} ms)`
+      : "";
   lines.push(
     `  tariff ${formatNumber(cfg.pricePerKwh, 2)} ${cfg.currency}/kWh, ` +
-      `poll ${cfg.pollIntervalMs} ms, format ${cfg.displayFormat}`,
+      `poll ${cfg.pollIntervalMs} ms${live}, format ${cfg.displayFormat}`,
   );
   lines.push(
     `  includeIdlePower ${cfg.includeIdlePower}, trackActiveTurns ${cfg.trackActiveTurns}`,
   );
+  // Per-class visibility (spec §12.2): an absent class names itself — the
+  // generic "none detected" line is dropped (it would double-say when both
+  // classes are empty; F5).
   lines.push("  sensors:");
-  const all = [...discovery.cpu, ...discovery.gpu];
-  if (all.length === 0) {
-    lines.push("    none detected");
-  }
-  for (const s of all) lines.push(sourceRow(s));
+  if (discovery.cpu.length === 0) lines.push("    no CPU sensor detected");
+  for (const s of discovery.cpu) lines.push(sourceRow(s));
+  if (discovery.gpu.length === 0) lines.push("    no GPU sensor detected");
+  for (const s of discovery.gpu) lines.push(sourceRow(s));
   for (const w of discovery.warnings) lines.push(`    warning: ${w}`);
 
   lines.push("  energy:");

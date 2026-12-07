@@ -20,6 +20,8 @@ import { ToolPowerSource, parseNvidiaSmiPower, parseRocmSmiPower, type SpawnFn }
 export interface DiscoveryDeps {
   read?: FileReadFn;
   spawn?: SpawnFn;
+  /** Injectable for tests: fake sysfs tree without touching the real one. */
+  readdir?: (dir: string) => Promise<string[]>;
   /** Injected for tests: list of tool names known to exist on this host. */
   toolExists?: (tool: string) => Promise<boolean>;
   nowMs?: number;
@@ -41,21 +43,44 @@ async function defaultReaddir(dir: string): Promise<string[]> {
   return m.readdir(dir);
 }
 
-function defaultToolExists(tool: string): Promise<boolean> {
-  return import("node:fs/promises")
-    .then((m) => m.access(`/usr/bin/${tool}`))
-    .then(() => true)
-    .catch(() => false);
+/**
+ * Tool availability = "spawnable within 2 s". We EXECUTE the probe instead
+ * of stat-ing a fixed path (`/usr/bin/<tool>`): that path check silently
+ * misses canonical ROCm installs (/opt/rocm/bin/rocm-smi), multi-user
+ * layouts and PATH-only installs, which previously disabled the GPU tool
+ * fallback without any warning (finding F2). Executing is the only probe
+ * that is definitionally consistent with the poll-time spawn — PATH,
+ * permissions and resolution can never disagree. `--version` is supported
+ * by both supported tools. Cost: one process per (re)discover, bounded
+ * 2 s, only reached when hwmon failed; spawnSync blocks the event loop at
+ * most 2 s in that case (once per session, acceptable, documented here).
+ */
+async function defaultToolExists(tool: string): Promise<boolean> {
+  try {
+    const { spawnSync } = await import("node:child_process");
+    const r = spawnSync(tool, ["--version"], { timeout: 2000, stdio: "ignore" });
+    // r.error set ⇒ ENOENT/EACCES (not usable). Present but refusing
+    // --version (exit != 0, no error) ⇒ still present: the real poll uses
+    // the tool's own argv and parses stdout.
+    return r.error === undefined;
+  } catch {
+    return false;
+  }
 }
 
-/** Probe: read a file once and parse it as a plausible power/counter value. */
+/**
+ * Probe: read a file once and check the whole (trimmed) content is a
+ * power/counter value: an optional sign, digits, optional decimals.
+ * Rejects "N/A", "123abc", "" so a half-written or driver-busy file can
+ * never be mistaken for a sensor (guard hardened in F4).
+ */
 async function probeFile(
   read: FileReadFn,
   path: string,
 ): Promise<{ ok: boolean; reason?: string }> {
   try {
     const text = (await read(path)).trim();
-    if (!/^-?\d/.test(text)) return { ok: false, reason: "not a number" };
+    if (!/^-?\d+(\.\d+)?$/.test(text)) return { ok: false, reason: "not a number" };
     return { ok: true };
   } catch (e) {
     return { ok: false, reason: (e as NodeJS.ErrnoException).code ?? String(e) };
@@ -71,50 +96,63 @@ async function listDir(readdir: (d: string) => Promise<string[]>, dir: string) {
 }
 
 /**
- * Find one hwmon chip dir by chip name. Returns the chip dir, or null.
+ * Find ALL hwmon chip dirs whose `name` is in `names` (multi-GPU hosts have
+ * one chip dir per GPU package; §6.4.3 sums them into one reading).
  * (Discovery is the only place that lists directories — §6.2.)
+ * One power file per chip: a chip is a package, and its other `powerN`
+ * files are sub-package splits of the SAME package — summing them would
+ * double-count. Rule documented here; revisit if a driver ever exposes
+ * multiple top-level package power files.
  */
-async function findHwmonChip(
-  readdir: (d: string) => Promise<string[]>,
-  names: Set<string>,
-): Promise<string | null> {
-  const chips = await listDir(readdir, HWMON_DIR);
-  for (const chip of chips) {
-    if (!chip.startsWith("hwmon")) continue;
-    try {
-      const m = await import("node:fs/promises");
-      const name = (await m.readFile(`${HWMON_DIR}/${chip}/name`, "utf8")).trim();
-      if (names.has(name)) return `${HWMON_DIR}/${chip}`;
-    } catch {
-      // unreadable chip: skip
-    }
-  }
-  return null;
-}
-
-async function firstPowerFile(
+async function findHwmonChips(
   readdir: (d: string) => Promise<string[]>,
   read: FileReadFn,
-  dir: string,
+  names: Set<string>,
   prefer: string[],
-): Promise<string | null> {
-  const entries = await listDir(readdir, dir);
-  // Prefer the named sensors (e.g. power1_average, power1_input) — a file
-  // named exactly `<base>` among `powerN_*` siblings.
-  for (const want of prefer) {
-    for (const e of entries) {
-      if (e === want) {
-        const p = `${dir}/${e}`;
-        if ((await probeFile(read, p)).ok) return p;
+  warnings: string[],
+): Promise<{ chip: string; powers: string[] }[]> {
+  const chips = await listDir(readdir, HWMON_DIR);
+  const out: { chip: string; powers: string[] }[] = [];
+  for (const chip of chips) {
+    if (!chip.startsWith("hwmon")) continue;
+    const dir = `${HWMON_DIR}/${chip}`;
+    let name: string | null = null;
+    try {
+      // Injected read (fs/promises in production): keeps the whole fake
+      // sysfs tree in one place and makes the chip listing unit-testable.
+      name = (await read(`${dir}/name`)).trim();
+    } catch {
+      continue; // unreadable chip: skip
+    }
+    if (name === null || !names.has(name)) continue;
+    // First readable of the verified file preference order.
+    const entries = await listDir(readdir, dir);
+    let power: string | null = null;
+    for (const want of prefer) {
+      if (entries.includes(want)) {
+        const p = `${dir}/${want}`;
+        if ((await probeFile(read, p)).ok) { power = p; break; }
       }
     }
+    if (power === null) {
+      // The chip matched but exposes no readable power file: a silent
+      // partial sum would hide a missing GPU from the total (the F2
+      // failure mode), so name it once (spec §12.1: technical detail in
+      // the warning; the one-shot loop notice covers it).
+      warnings.push(
+        `found ${name} chip ${chip} but no readable power file; its power is not counted.`,
+      );
+      continue;
+    }
+    out.push({ chip: dir, powers: [power] });
   }
-  return null;
+  return out;
 }
 
 async function discoverCpu(
   cfg: Config,
   read: FileReadFn,
+  readdir: (d: string) => Promise<string[]>,
   warnings: string[],
 ): Promise<PowerSource[]> {
   // 1) Override (R1/§6.4.5): points directly at an energy_uj (RAPL) file.
@@ -130,15 +168,12 @@ async function discoverCpu(
       ];
     }
     warnings.push(
-      `Configured CPU sensor path is not usable (${probe.reason}); auto-detecting instead.`,
+      `Configured CPU sensor path ${cfg.cpuSensorPath} is not usable (${probe.reason}); auto-detecting instead.`,
     );
   }
 
   // 2) RAPL auto-detect: /sys/class/powercap/intel-rapl:*/energy_uj.
-  const entries = await listDir(
-    (d) => import("node:fs/promises").then((m) => m.readdir(d)),
-    POWERCAP_DIR,
-  );
+  const entries = await listDir(readdir, POWERCAP_DIR);
   const raplPaths: string[] = [];
   for (const e of entries.sort()) {
     if (!e.startsWith("intel-rapl:")) continue;
@@ -165,27 +200,24 @@ async function discoverCpu(
   );
 
   // 3) hwmon CPU package power (cpu_thermal / k10temp / zenpower).
-  const chip = await findHwmonChip(
-    (d) => import("node:fs/promises").then((m) => m.readdir(d)),
+  //    Sum every matching chip's package power file into one source (§6.4.3).
+  const chips = await findHwmonChips(
+    readdir,
+    read,
     CPU_CHIP_NAMES,
+    ["power1_input", "power1_average"],
+    warnings,
   );
-  if (chip) {
-    const file = await firstPowerFile(
-      (d) => import("node:fs/promises").then((m) => m.readdir(d)),
-      read,
-      chip,
-      ["power1_input", "power1_average"],
-    );
-    if (file) {
-      return [
-        new HwmonPowerSource({
-          paths: [file],
-          provenance: file,
-          sensorClass: "cpu",
-          read,
-        }),
-      ];
-    }
+  const cpuPaths = chips.flatMap((c) => c.powers);
+  if (cpuPaths.length > 0) {
+    return [
+      new HwmonPowerSource({
+        paths: cpuPaths,
+        provenance: cpuPaths.join(", "),
+        sensorClass: "cpu",
+        read,
+      }),
+    ];
   }
   return [];
 }
@@ -193,6 +225,7 @@ async function discoverCpu(
 async function discoverGpu(
   cfg: Config,
   read: FileReadFn,
+  readdir: (d: string) => Promise<string[]>,
   toolExists: (t: string) => Promise<boolean>,
   spawn: SpawnFn | undefined,
   warnings: string[],
@@ -211,32 +244,29 @@ async function discoverGpu(
       ];
     }
     warnings.push(
-      `Configured GPU sensor path is not usable (${probe.reason}); auto-detecting instead.`,
+      `Configured GPU sensor path ${cfg.gpuSensorPath} is not usable (${probe.reason}); auto-detecting instead.`,
     );
   }
 
-  // 2) hwmon amdgpu / i915.
-  const chip = await findHwmonChip(
-    (d) => import("node:fs/promises").then((m) => m.readdir(d)),
+  // 2) hwmon amdgpu / i915 — sum every chip's package power file into one
+  //    source (multi-GPU hosts; §6.4.3).
+  const chips = await findHwmonChips(
+    readdir,
+    read,
     GPU_CHIP_NAMES,
+    ["power1_average", "power1_input"],
+    warnings,
   );
-  if (chip) {
-    const file = await firstPowerFile(
-      (d) => import("node:fs/promises").then((m) => m.readdir(d)),
-      read,
-      chip,
-      ["power1_average", "power1_input"],
-    );
-    if (file) {
-      return [
-        new HwmonPowerSource({
-          paths: [file],
-          provenance: file,
-          sensorClass: "gpu",
-          read,
-        }),
-      ];
-    }
+  const gpuPaths = chips.flatMap((c) => c.powers);
+  if (gpuPaths.length > 0) {
+    return [
+      new HwmonPowerSource({
+        paths: gpuPaths,
+        provenance: gpuPaths.join(", "),
+        sensorClass: "gpu",
+        read,
+      }),
+    ];
   }
 
   // 3) Tool fallbacks (probed ONCE for availability — §6.4.4).
@@ -274,9 +304,10 @@ export async function discoverSources(
   deps: DiscoveryDeps = {},
 ): Promise<DiscoveredSources> {
   const read = deps.read ?? defaultRead;
+  const readdir = deps.readdir ?? defaultReaddir;
   const toolExists = deps.toolExists ?? defaultToolExists;
   const warnings: string[] = [];
-  const cpu = await discoverCpu(cfg, read, warnings);
-  const gpu = await discoverGpu(cfg, read, toolExists, deps.spawn, warnings);
+  const cpu = await discoverCpu(cfg, read, readdir, warnings);
+  const gpu = await discoverGpu(cfg, read, readdir, toolExists, deps.spawn, warnings);
   return { cpu, gpu, warnings };
 }

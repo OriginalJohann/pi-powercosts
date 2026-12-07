@@ -58,6 +58,7 @@ function makeDeps(store: ConfigStore, over: Record<string, unknown> = {}) {
       setStatus: () => {},
     },
     mode: "tui",
+    loopIntervalMs: null,
     onConfigLoaded: async (cfg: Config) => {
       reloaded.push(cfg);
     },
@@ -131,6 +132,49 @@ test("config: editor exits after saving → auto reload", async () => {
     assert.ok(
       notes.some((n) => /config saved/.test(n)),
       `expected "config saved" note, got: ${notes.join(" | ")}`,
+    );
+  });
+});
+
+test("config: file invalid on disk → editor STILL opens (fix-broken path)", async () => {
+  await withStore(async (store) => {
+    const { writeFile } = await import("node:fs/promises");
+    await store.save(DEFAULT_CONFIG);
+    // The user's file is broken (relative path fails "must be an absolute
+    // path"). /power config must still open it — the editor is the tool
+    // that fixes a broken config. (Regression: the pre-read used to
+    // re-throw every non-missing ConfigError ⇒ catch-all, editor never
+    // opened.)
+    const broken = JSON.stringify(
+      { ...DEFAULT_CONFIG, cpuSensorPath: "relative/path" },
+      null,
+      2,
+    );
+    const { deps, notes, opened, reloaded } = makeDeps(store, {
+      openEditor: async (editor: string, args: string[]) => {
+        opened.push([editor, ...args]);
+        // "save" (still invalid) with a guaranteed-new mtime.
+        await writeFile(store.path, broken);
+        const now = new Date(Date.now() + 5000);
+        await import("node:fs/promises").then((m) =>
+          m.utimes(store.path, now, now),
+        );
+        return 0;
+      },
+    });
+    await createPowerCommand(deps)("config"); // must not throw
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0]![1], store.path);
+    assert.equal(reloaded.length, 0); // invalid ⇒ nothing applied
+    assert.ok(
+      notes.some((n) =>
+        /config reload failed/i.test(n) && /absolute path/.test(n),
+      ),
+      `expected reload-failed warning, got: ${notes.join(" | ")}`,
+    );
+    assert.ok(
+      !notes.some((n) => n.startsWith("power command failed")),
+      `no catch-all expected, got: ${notes.join(" | ")}`,
     );
   });
 });

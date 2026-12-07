@@ -505,8 +505,10 @@ Ordered attempt, first working wins:
 
 Multi-GPU: if a tool source reports multiple GPUs, their powers are summed into
 one `gpu/...` reading so the footer stays single-valued; `/power status` lists
-per-GPU rows. hwmon chips expose one board sensor per chip; multiple chips are
-summed identically.
+per-GPU rows. hwmon: **one power file per chip** (a chip is a package; its
+other `powerN` files are sub-package splits of the same package — summing
+them would double-count), and all matching chips are summed into one source
+per class.
 
 #### 6.4.4 Tool fallbacks (R2, R12)
 
@@ -514,9 +516,12 @@ summed identically.
   string), 5 s timeout, `stdout` capped (16 KB). Exit ≠ 0 or timeout ⇒ source
   disabled for the session (one `notify` warning, no retry storm).
 - The discovered *availability* of a tool is checked **once** at discovery
-  (`spawn … --version`-style cheap probe with 2 s timeout); the cached
-  `which`-equivalent result gates later spawns, so a missing tool costs one
-  probe per session, not one spawn per tick.
+  by **executing** `<tool> --version` (2 s bound, stdio ignored): an
+  execution probe is the only probe that can never disagree with the
+  poll-time spawn (PATH, permissions, `/usr/bin` layouts). Missing/unusable
+  ⇒ ENOENT/EACCES ⇒ not usable; present but refusing `--version` ⇒ still
+  present (the real poll uses the tool's own argv). So a missing tool costs
+  one probe per session, not one spawn per tick.
 - Cadence: a tool source polls every 3rd tick (cached value re-emitted in
   between), since its spawn cost dominates.
 
@@ -708,8 +713,8 @@ subcommand. Unknown/empty args ⇒ inline usage line in the TUI (`notify`).
 | Command | Behavior |
 |---|---|
 | `/power` | usage + current session summary (one `notify`, no state change) |
-| `/power config` | Writes the config file if missing (documented defaults), resolves the editor (**XDG desktop default** → `$VISUAL` → `$EDITOR` → `vi`), then hands the terminal to it: `ctx.ui.custom` → `tui.stop()` → `spawnSync(stdio: "inherit")` → `tui.start()` (the documented pi pattern for editors/pagers). If the editor binary cannot be launched (ENOENT), the config **directory** is opened in the desktop file manager (`xdg-open`) instead; in non-TUI modes the file manager is used directly. On editor exit the file's mtime is checked: changed ⇒ auto `reload` ("config saved"), unchanged ⇒ "config unchanged". |
-| `/power reload` | `configStore.load()`; on success: atomic swap of live config (new `Config` object; meter re-applies `pricePerKwh`/`includeIdlePower`/`trackActiveTurns` via `cloneOptions`), re-run discovery **only if** sensor-path keys changed, `notify "reloaded"` with the new tariff. On failure: keep live config, `notify` with friendly reason. |
+| `/power config` | Writes the config file if missing (documented defaults), resolves the editor (**XDG desktop default** → `$VISUAL` → `$EDITOR` → `vi`), then hands the terminal to it: `ctx.ui.custom` → `tui.stop()` → `spawnSync(stdio: "inherit")` → `tui.start()` (the documented pi pattern for editors/pagers). If the editor binary cannot be launched (ENOENT), the config **directory** is opened in the desktop file manager (`xdg-open`) instead; in non-TUI modes the file manager is used directly. On editor exit the file's mtime is checked: changed ⇒ auto `reload` ("config saved"), unchanged ⇒ "config unchanged". An **invalid** file (schema failure) never blocks opening the editor — the editor is how a broken config gets fixed; the post-exit reload re-validates, warns, and keeps the previous live values. |
+| `/power reload` | `configStore.load()`; on success: atomic swap of live config (new `Config` object; meter re-applies `pricePerKwh`/`includeIdlePower`/`trackActiveTurns` via `cloneOptions`), re-run discovery **only if** sensor-path keys changed, restart the poll loop **if** `pollIntervalMs` changed (the single loop is cleared and re-created; a mid-flight tick completing against the old cadence is harmless — `inFlight` serializes, the meter is continuous), `notify "reloaded"` with the new tariff. On failure: keep live config, `notify` with friendly reason. |
 | `/power reset` | `meter.reset()`; re-anchors RAPL counters and timestamps (energy 0, cost 0, duration 0); `notify "session counters reset"`. Does **not** touch config. |
 | `/power status` | Multi-line report (`formatStatusReport`), shown via `notify` (long message) — includes: config path + effective values (tariff, currency, interval, modes); per-class sensor table: source id, kind, provenance path/tool, last watts, last error; energy: session total / active / idle / last turn (µWh→Wh/kWh), cost for both bases; session duration (h m s), sample count, tick cadence, gaps count since start; warnings list. |
 
@@ -784,7 +789,7 @@ subprocess the command path starts and, by design, it is **foreground**
 |---|---|---|---|
 | CPU source unreadable (e.g. RAPL perms) | GPU-only watts + `(gpu)` | one `notify` warning (friendly) | path + `EACCES/ENOENT` reason |
 | No CPU source at all | GPU watts + `(gpu)` / `cpu: ?` | one warning | "no CPU sensor detected" |
-| No GPU (common) | CPU watts, no marker | none (informational only) | "no GPU sensor (none detected)" |
+| No GPU (common) | CPU watts, no marker | none (informational only) | "no GPU sensor detected" |
 | No CPU **and** no GPU | `⚡ n/a` | one warning, suggests `/power config` sensor overrides | both "not detected" + hint text |
 | Source fails mid-session (permissions change, driver reload) | drops out of sum; marker as above | one warning (dedup'd: max 1 per class per 10 min) | last error + time |
 | Config invalid | runs on previous live config | one warning naming file path (no internals) | effective config + "file invalid, using live defaults" |

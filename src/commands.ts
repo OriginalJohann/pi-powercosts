@@ -44,6 +44,15 @@ export interface PowerCommandDeps {
    * Resolves with 0 on success, 1 otherwise.
    */
   openFileManager: (dir: string) => Promise<number>;
+  /**
+   * The ACTUAL loop interval the session seam runs (null = no loop yet);
+   * `/power status` reports it instead of trusting the config file (F7).
+   */
+  loopIntervalMs: number | null;
+  /** Applied after a successful reload (index.ts: seam.apply(cfg)). */
+  onConfigLoaded: (cfg: Config) => void | Promise<void>;
+  /** `reset` handler (index.ts: meter.reset(now)). */
+  onReset: () => void;
 }
 
 export type PowerHandler = (args: string, ctx: unknown) => Promise<void>;
@@ -150,15 +159,17 @@ export function createPowerCommand(deps: PowerCommandDeps): PowerHandler {
 
 async function handleConfig(deps: PowerCommandDeps): Promise<void> {
   // Write documented defaults if the file is missing, so the editor always
-  // has a file to open.
+  // has a file to open. An INVALID file does NOT block opening the editor:
+  // the editor is precisely how you fix a broken config. The post-exit
+  // reload re-validates and keeps the previous values on failure (warning),
+  // so this pre-read only ever acts on the missing-file case.
   try {
     await deps.configStore.load();
   } catch (e) {
     if (e instanceof ConfigError && /does not exist/i.test(e.reason)) {
       await deps.configStore.save(DEFAULT_CONFIG);
-    } else {
-      throw e;
     }
+    // else: invalid file — open it as-is; see note above.
   }
 
   const editor = await resolveEditor();
@@ -265,6 +276,7 @@ function handleStatus(deps: PowerCommandDeps): void {
       deps.discovery,
       now,
       deps.configStore.path,
+      deps.loopIntervalMs,
     ),
     "info",
   );

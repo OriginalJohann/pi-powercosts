@@ -91,8 +91,18 @@ export class RaplSource implements PowerSource {
 
     let totalUJ = 0n;
     for (const r of results as { value: string }[]) {
-      const text = r.value.trim();
-      const v = BigInt(text);
+      // Transient non-numeric reads ("", "N/A", a half-written file) are
+      // handled exactly like a failed read (F3): no exception, no anchor
+      // update, `lastError` set, poll ⇒ null. This keeps a good source from
+      // tripping the 3-strike quarantine over one bad kernel write, and
+      // mirrors HwmonPowerSource's finite/non-negative guard (parity).
+      const t = r.value.trim();
+      if (!/^-?\d+$/.test(t)) {
+        this.lastError =
+          `RAPL counter not an integer (transient?): ${t.slice(0, 16)}`;
+        return null;
+      }
+      const v = BigInt(t);
       if (v < 0n) return null; // sanity: counter can never be negative
       totalUJ += v;
     }

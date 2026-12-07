@@ -27,14 +27,14 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 
 | Path | Purpose |
 |---|---|
-| `src/index.ts` | Extension factory (default export): wires pi lifecycle events → poll loop → footer; owns no business logic. Footer slot `power-cost` |
+| `src/index.ts` | Extension factory (default export): wires pi lifecycle events → poll loop → footer; owns no business logic. Footer slot `power-cost`. Exports `createReloadSeam`/`ReloadSeam`/`makeTimerLoop` — the reload seam (config swap, conditional re-discovery, loop restart) so `/power reload` behavior is testable without pi |
 | `src/tick.ts` | `tickOnce()` — one poll-loop tick as a pure testable function (§6.1): polls enabled sources, surfaces one-shot warnings, quarantined sources skipped, one footer per tick, loop-level fault isolation |
 | `src/config.ts` | `ConfigStore` for `config.json` in the extension install dir (dir injected via constructor; first run: defaults written atomically, 0600), strict per-key validation (`validateConfig` with named reasons), `ConfigError` |
 | `src/meter.ts` | `EnergyMeter`: µWh accumulation (rectangular rule over monotonic `performance.now()`), idle/active split, last-turn freeze, `cloneOptions()` for reload, null-tick invariants (no accrual, clock frozen, never NaN/Infinity) |
 | `src/display.ts` | `formatFooter` (compact/detailed, 48-cell cap, §9.2 degradation states), `formatStatusReport` (only place with technical detail), `formatNumber`/`formatWatts`/`formatEnergy`/`formatEnergyKwh`/`formatCost` (one number helper for all outputs) |
-| `src/commands.ts` | `/power [config\|reload\|reset\|status]` via `createPowerCommand()`; `/power config`: XDG-default → `$VISUAL` → `$EDITOR` → `vi` resolution, terminal hand-over via injected `openEditor` hook, file-manager fallback, mtime auto-reload on return; friendly catch-all (no stack traces) |
+| `src/commands.ts` | `/power [config\|reload\|reset\|status]` via `createPowerCommand()`; `/power config`: XDG-default → `$VISUAL` → `$EDITOR` → `vi` resolution, terminal hand-over via injected `openEditor` hook, file-manager fallback, mtime auto-reload on return (invalid file never blocks the editor — fix-broken path); friendly catch-all (no stack traces) |
 | `src/sensors/types.ts` | `PowerReading`, `PowerSource` contract (incl. `consumeWarning()`), `DiscoveredSources` |
-| `src/sensors/discovery.ts` | Discovery: config override → auto-detect; probe-once; disabled sources never polled; per-class warnings |
+| `src/sensors/discovery.ts` | Discovery: config override → auto-detect; probe-once (`probeFile` numeric guard); disabled sources never polled; per-class warnings; multi-chip hwmon sum (one power file per chip); tool availability by **execution** probe (`--version`, 2 s) |
 | `src/sensors/rapl.ts` | `RaplSource` (CPU): cumulative `energy_uj` delta→W, `BigInt`, wrap/reset discard + re-anchor + one warning, plausibility bound; `FileReadFn` (reused by hwmon) |
 | `src/sensors/hwmon.ts` | `HwmonPowerSource` (GPU, CPU fallback): `powerN_*` files in **µW** (value / 1e6 = W, verified: `power1_cap_max` 245000000 = 245 W), multi-path sum, finite/non-negative guard, sanity ceiling |
 | `src/sensors/tool.ts` | `ToolPowerSource` (GPU fallback): argv-array spawn, 5 s timeout, 16 KB cap, cadence gate (1 spawn / 3 ticks), one-shot disable; `parseNvidiaSmiPower`, `parseRocmSmiPower` |
@@ -44,6 +44,9 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 | Path | Purpose |
 |---|---|
 | `test/fixtures/fake-source.ts` | `FakeSource`: scripted watt/null sequence, `pollCount` counting, one-shot warning queue |
+| `test/discovery.test.ts` | Discovery: override short-circuit (incl. broken override), RAPL zone selection, multi-chip sum, one power file per chip, skipped-chip warning, probe numeric guard, tool-fallback order, PATH-only tool (F2) |
+| `test/lifecycle.test.ts` | Reload seam (F1): interval change → exactly one loop (clear+make), path change → re-discovery with close-after-swap order, price-only → meter `cloneOptions` only, degraded heal notice (one-shot), failed re-discovery keeps old sources, stale source never polled, idempotence |
+| `test/tool.test.ts` | Tool fallback: cadence (spawn every Nth tick, cached re-emit), one-shot disable on exit≠0/timeout/parse failure, warning consumed once, `close()` stops spawning; `parseNvidiaSmiPower`/`parseRocmSmiPower` (multi-GPU sum, junk/`[N/A]`/empty rejected) |
 | `test/meter.test.ts` | Integration math, µWh precision, idle/active split, last-turn freeze, reset re-anchoring, null-tick invariants, cost-basis switching |
 | `test/rapl.test.ts` | Delta→W, wrap-around, reset-to-small, huge Δt (suspend), multi-zone sum, unreadable file |
 | `test/config.test.ts` | Defaults generation (0600), every invalid shape rejected with named reason, overrides, boundaries |
@@ -59,3 +62,4 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 | `resources/sensor-discovery-notes.md` | Live hardware sensor discovery results for host `flixos` (RAPL perms, hwmon chips, GPU load response) |
 | `plans/architecture_doc_2026-12-06_07-08.md` | Plan + decisions log for the architecture document task |
 | `plans/implementation_2026-12-06_10-04.md` | Plan + status for the implementation task |
+| `plans/review_fixes_2026-12-07_08-15.md` | Plan + status for the 2026-12-07 code-review fixes (F1–F6) |

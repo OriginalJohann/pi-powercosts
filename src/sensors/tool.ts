@@ -11,8 +11,9 @@
  * Multi-GPU output is summed into one class reading (§6.4.3).
  */
 
-import type { PowerReading, PowerSource } from "./types.ts";
+import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import type { PowerReading, PowerSource } from "./types.ts";
 
 export interface SpawnFn {
   (
@@ -43,8 +44,7 @@ function defaultSpawn(
   args: string[],
   opts: { timeout: number; maxBuffer: number },
 ): ChildProcess {
-  const cp = import("node:child_process");
-  return cp.spawn(file, args, { timeout: opts.timeout, maxBuffer: opts.maxBuffer });
+  return spawn(file, args, { timeout: opts.timeout, maxBuffer: opts.maxBuffer });
 }
 
 export class ToolPowerSource implements PowerSource {
@@ -172,7 +172,12 @@ export function parseNvidiaSmiPower(stdout: string): number | null {
   let total = 0;
   let any = false;
   for (const line of stdout.split(/\r?\n/)) {
-    const t = line.trim().replace(/[\s"[]watts[)\]]*$/i, "");
+    // Tolerate CSV quoting ("34.50"), a "watts" unit suffix and the header
+    // line: everything that is not a number after this must stay non-numeric.
+    let t = line.trim();
+    t = t.replace(/[\s"[]?watts[)\]";\s]*$/i, "");
+    t = t.replace(/^[\s"[]/, "").replace(/[)\]";\s]*$/, "");
+    if (t === "") continue; // Number("") === 0: empty output is NOT 0 W
     const v = Number(t);
     if (Number.isFinite(v) && v >= 0 && v <= 400) {
       total += v;
@@ -183,22 +188,27 @@ export function parseNvidiaSmiPower(stdout: string): number | null {
 }
 
 /**
- * Parse `rocm-smi --showpower` output. The table looks like:
- *   "  GPU   Avg Power (W)  ..." with one row per GPU; we sum the
- *   "Avg Power" column values.
+ * Parse `rocm-smi --showpower` output. REAL sample (ROCm-SMI 4.0.0, host
+ * flixos, 2026-12-07) — one row per GPU between banner lines:
+ *
+ *   ============== Power Consumption ==============
+ *   GPU[0]        : Average Graphics Package Power (W): 13.0
+ *
+ * Row rule: `GPU[<index>]` … `(W): <value>`; the power is the last number on
+ * the row. Multi-GPU hosts emit one such row per GPU — we sum them into one
+ * class reading (§6.4.3).
  */
 export function parseRocmSmiPower(stdout: string): number | null {
   let total = 0;
   let any = false;
   for (const line of stdout.split(/\r?\n/)) {
-    // Row start: optional spaces, then the GPU index, then its power.
-    const m = line.match(/^\s*\d+\s+([\d.]+)/);
-    if (m) {
-      const v = Number(m[1]);
-      if (Number.isFinite(v) && v >= 0 && v <= 400) {
-        total += v;
-        any = true;
-      }
+    if (!/GPU\s*\[\s*\d+\s*\]/i.test(line)) continue; // not a GPU row
+    const nums = line.match(/[\d.]+/g);
+    if (nums === null || nums.length === 0) continue;
+    const v = Number(nums[nums.length - 1]); // last number = the (W) value
+    if (Number.isFinite(v) && v >= 0 && v <= 400) {
+      total += v;
+      any = true;
     }
   }
   return any ? total : null;

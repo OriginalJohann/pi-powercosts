@@ -93,6 +93,46 @@ test("concurrent multi-zone sum: all zones' deltas are added", async () => {
   assert.ok(Math.abs(r.watts - 50) < 1e-9);
 });
 
+test("F3: transient blank read ⇒ null without throwing, anchor untouched", async () => {
+  // Reader script: anchor value, then a transient blank, then the same
+  // value again. The blank sample must NOT move the anchor, so the third
+  // poll measures the delta from the FIRST value (t=0), not a reset.
+  const s = new RaplSource({
+    paths: ["/fake/energy_uj"],
+    read: scriptedReader([UJ(1_000_000_000), "", UJ(1_000_000_000)]),
+  });
+  assert.equal(await s.poll(0), null); // anchor at 1e9
+  const p2 = s.poll(1000);
+  await assert.doesNotReject(p2); // transient blank must not throw
+  const r = await p2;
+  assert.equal(r, null);
+  assert.ok(s.lastError?.includes("not an integer"));
+  // Recovery: no exception, still no sample (anchor unchanged ⇒ Δ = 0 over
+  // 2 s ⇒ 0 W), and the stale error is cleared.
+  const p3 = s.poll(2000);
+  await assert.doesNotReject(p3);
+  const r3 = await p3;
+  assert.ok(r3 !== null);
+  assert.equal(r3.watts, 0);
+  assert.equal(s.lastError, null);
+  assert.equal(s.lastWatts, 0);
+});
+
+test("F3: transient \"N/A\" rejected like a blank — no throw, no quarantine input", async () => {
+  const s = new RaplSource({
+    paths: ["/fake/energy_uj"],
+    read: scriptedReader([UJ(1_000_000_000), "N/A"]),
+  });
+  assert.equal(await s.poll(0), null);
+  const p = s.poll(1000);
+  await assert.doesNotReject(p); // "N/A" must not throw
+  const r = await p;
+  assert.equal(r, null);
+  assert.ok(s.lastError?.includes("not an integer"));
+  // No wrap/reset warning: this is a read problem, not a counter problem.
+  assert.equal(s.consumeWarning(), null);
+});
+
 test("unreadable file: poll returns null and records the error", async () => {
   const s = new RaplSource({
     paths: ["/fake/energy_uj"],
