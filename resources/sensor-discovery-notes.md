@@ -46,7 +46,7 @@ marker. Design fix: architecture doc §6.4.2 fallback chain updated accordingly.
 ## 4. GPU power: `amdgpu` hwmon — **works, user-readable** ✔
 
 - Chip: `/sys/class/hwmon/hwmon2` (`name` = `amdgpu`), files:
-  - `power1_average` — instantaneous/avg board (PPT domain) power, **units: 100 mW**
+  - `power1_average` — instantaneous/avg board (PPT domain) power, **units: µW** (value / 1e6 = W)
   - `power1_label` = `PPT`
   - `power1_cap` = 245 W, `power1_cap_default` = 245 W, `power1_cap_min` = 171 W
   - `power1_cap_max` = 245 W, `power1_cap` (current limit) = 245 W

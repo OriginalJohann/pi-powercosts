@@ -1,0 +1,13 @@
+{
+  "name": "pi-powercosts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "pi coding agent extension: local LLM CPU/GPU power, energy (Wh/kWh) and cost tracker for the pi TUI footer",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=22.6"
+  }
+}

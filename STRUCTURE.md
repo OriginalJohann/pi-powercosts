@@ -9,7 +9,8 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 | `AGENTS.md` | Agent workflow rules (governs all work in this repo) |
 | `INSTRUCTIONS.md` | Product requirements for the `pi-powercosts` extension |
 | `STRUCTURE.md` | This file — keep updated when files are added/removed/changed |
-| `README.md` | Remote-provided project readme (from GitHub) |
+| `README.md` | Project readme (short usage) |
+| `package.json` | ESM package metadata + `test` script (`node --test test/`) |
 
 ## Directories
 
@@ -19,19 +20,41 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 | `resources/` | Architecture notes, sensor discovery notes, analysis docs (required location for these per `INSTRUCTIONS.md` §3) |
 | `scratchpad/` | Temporary working files (git-ignored; deleted after confirmed commits) |
 | `shells/` | Reserved for shell snippets (currently empty) |
-| `test/` | Unit tests for the extension (mocked sensor fixtures; no live hardware) |
+| `src/` | Extension source (see below) |
+| `test/` | Unit tests (mocked sensor fixtures; no live hardware) |
 
-## Documents (created 2026-12-06)
+## Source (`src/`)
 
 | Path | Purpose |
 |---|---|
-| `resources/architecture.md` | Detailed architecture for `INSTRUCTIONS.md` requirements: sensor pipeline (RAPL/hwmon/tools), energy/cost model, config schema, footer & `/power` command design, lifecycle state machine, error handling, testing strategy. §6/§17 updated with 2026-12-06 live hardware verification |
-| `resources/sensor-discovery-notes.md` | Live hardware sensor discovery results for host `flixos` (RAPL perms, hwmon chips, GPU load response) + open RAPL-permission decision |
+| `src/index.ts` | Extension factory (default export): wires pi lifecycle events → poll loop → footer; owns no business logic. Footer slot `power-cost` |
+| `src/tick.ts` | `tickOnce()` — one poll-loop tick as a pure testable function (§6.1): polls enabled sources, surfaces one-shot warnings, quarantined sources skipped, one footer per tick, loop-level fault isolation |
+| `src/config.ts` | `ConfigStore` for `~/.pi/pi-power-cost/config.json`: first-run defaults (atomic write, 0600), strict per-key validation (`validateConfig` with named reasons), `ConfigError` |
+| `src/meter.ts` | `EnergyMeter`: µWh accumulation (rectangular rule over monotonic `performance.now()`), idle/active split, last-turn freeze, `cloneOptions()` for reload, null-tick invariants (no accrual, clock frozen, never NaN/Infinity) |
+| `src/display.ts` | `formatFooter` (compact/detailed, 48-cell cap, §9.2 degradation states), `formatStatusReport` (only place with technical detail), `formatNumber`/`formatWatts`/`formatEnergy`/`formatEnergyKwh`/`formatCost` (one number helper for all outputs) |
+| `src/commands.ts` | `/power [config\|reload\|reset\|status]` via `createPowerCommand()`; `/power config` spawns detached `$EDITOR` + mtime auto-reload; friendly catch-all (no stack traces) |
+| `src/sensors/types.ts` | `PowerReading`, `PowerSource` contract (incl. `consumeWarning()`), `DiscoveredSources` |
+| `src/sensors/discovery.ts` | Discovery: config override → auto-detect; probe-once; disabled sources never polled; per-class warnings |
+| `src/sensors/rapl.ts` | `RaplSource` (CPU): cumulative `energy_uj` delta→W, `BigInt`, wrap/reset discard + re-anchor + one warning, plausibility bound; `FileReadFn` (reused by hwmon) |
+| `src/sensors/hwmon.ts` | `HwmonPowerSource` (GPU, CPU fallback): `powerN_*` files in **µW** (value / 1e6 = W, verified: `power1_cap_max` 245000000 = 245 W), multi-path sum, finite/non-negative guard, sanity ceiling |
+| `src/sensors/tool.ts` | `ToolPowerSource` (GPU fallback): argv-array spawn, 5 s timeout, 16 KB cap, cadence gate (1 spawn / 3 ticks), one-shot disable; `parseNvidiaSmiPower`, `parseRocmSmiPower` |
+
+## Tests (`test/`)
+
+| Path | Purpose |
+|---|---|
+| `test/fixtures/fake-source.ts` | `FakeSource`: scripted watt/null sequence, `pollCount` counting, one-shot warning queue |
+| `test/meter.test.ts` | Integration math, µWh precision, idle/active split, last-turn freeze, reset re-anchoring, null-tick invariants, cost-basis switching |
+| `test/rapl.test.ts` | Delta→W, wrap-around, reset-to-small, huge Δt (suspend), multi-zone sum, unreadable file |
+| `test/config.test.ts` | Defaults generation (0600), every invalid shape rejected with named reason, overrides, boundaries |
+| `test/display.test.ts` | Exact spec footer strings, 48-cell cap, degradation states, formatter helpers, status report shape |
+| `test/polling.test.ts` | Polling discipline: disabled never polled, 1 poll/source/tick, null-gap energy, source-less `n/a`, one-shot warnings, rejection safety |
+
+## Documents
+
+| Path | Purpose |
+|---|---|
+| `resources/architecture.md` | Detailed architecture for `INSTRUCTIONS.md` requirements: sensor pipeline (RAPL/hwmon/tools), energy/cost model, config schema, footer & `/power` command design, lifecycle state machine, error handling, testing strategy. §6/§17 live hardware verification (2026-12-06, incl. µW units) |
+| `resources/sensor-discovery-notes.md` | Live hardware sensor discovery results for host `flixos` (RAPL perms, hwmon chips, GPU load response) |
 | `plans/architecture_doc_2026-12-06_07-08.md` | Plan + decisions log for the architecture document task |
-
-## Future (planned, not yet created)
-
-The extension source itself (per `resources/architecture.md` §4.1) will land
-as `src/` at the workspace root or an extension subdirectory once implementation
-is instructed; `test/` will then contain the unit tests listed in the
-architecture doc §13.
+| `plans/implementation_2026-12-06_10-04.md` | Plan + status for the implementation task |

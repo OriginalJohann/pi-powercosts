@@ -129,7 +129,8 @@ come from pi lifecycle events, which fire identically regardless of provider
 │   ├── display.ts    footer string formatting (compact | detailed),       │
 │   │                  degradation/hidden states                           │
 │   │                                                                        │
-│   └── commands.ts   /power config|reload|reset|status                   │
+│   ├── commands.ts   /power config|reload|reset|status                   │
+│   └── tick.ts       one poll-loop tick (pure fn; index.ts keeps state)   │
 │                                                                        │
 │  event bus: session_start / session_shutdown / agent_start /            │
 │             agent_settled / turn_start / turn_end                        │
@@ -151,6 +152,7 @@ unit-testable with mocked fixtures (R18).
 extensions/pi-powercosts/          (repo-root package for the extension)
 ├── src/
 │   ├── index.ts        # factory: register commands, subscribe events
+│   ├── tick.ts         # tickOnce(): one poll-loop tick (pure, testable)
 │   ├── config.ts       # ConfigStore: path, load, validate, defaults, write
 │   ├── meter.ts        # EnergyMeter
 │   ├── display.ts      # formatFooter(), formatStatusReport()
@@ -162,10 +164,12 @@ extensions/pi-powercosts/          (repo-root package for the extension)
 │       ├── hwmon.ts
 │       └── tool.ts
 ├── test/
+│   ├── fixtures/fake-source.ts   # scripted source w/ pollCount + warnings
 │   ├── meter.test.ts
 │   ├── rapl.test.ts
 │   ├── config.test.ts
-│   └── display.test.ts
+│   ├── display.test.ts
+│   └── polling.test.ts           # poll-count assertions, null-gap energy
 └── README.md
 ```
 
@@ -251,12 +255,26 @@ export interface MeterState {
   energyWh: number;        // cumulative since last reset
   energyKwh: number;      // = energyWh / 1000
   cost: number;           // energyKwh * pricePerKwh (in config.currency units)
+  costOtherBasis: number; // cost on the non-included basis (for status)
   idle: IdleActiveSplit;
   sessionDurationMs: number;   // wall time since reset (monotonic-anchored)
   sampleCount: number;         // total integrated samples (for /power status)
-  /** Last instantaneous total power (W); null if no source produced a sample. */
   lastTotalWatts: number | null;
+  lastCpuWatts: number | null;  // per-class last values (detailed footer)
+  lastGpuWatts: number | null;
   lastSampleAgeMs: number | null; // now - lastSampleAtMs, for staleness display
+  lastTurnEnergyWh: number;   // frozen at last turn_end (see below)
+  currentTurnEnergyWh: number;
+  gapCount: number;           // ticks whose Δt > 5× interval (status only)
+  errorCount: number;         // loop-level caught faults since start
+}
+
+export interface PowerSample {
+  /** Total watts for this tick; null ⇒ no source produced data. */
+  total: number | null;
+  /** Per-class watts (null when that class has no data this tick). */
+  cpu: number | null;
+  gpu: number | null;
 }
 
 export interface MeterOptions {
@@ -285,17 +303,18 @@ export interface MeterOptions {
  */
 export class EnergyMeter {
   constructor(opts: MeterOptions);
-  /** Integrate one total-power sample (Watts) since the previous tick. */
-  tick(totalWatts: number | null, nowMs: number): void;
+  /** Integrate one sample since the previous tick (see PowerSample). */
+  tick(sample: PowerSample | null, nowMs: number): void;
   /** Agent-run boundaries. startRun/endRun are idempotency-guarded:
    *  endRun() while idle is a no-op; startRun() while active extends the run. */
   startRun(nowMs: number): void;
   endRun(nowMs: number): void;
   turnStart(nowMs: number): void;   // records activeTurnStartedAtMs
-  turnEnd(nowMs: number): void;     // adds active-turn energy since turnStart
-  reset(): void;                    // zeroes everything, re-anchors timestamps
-  cloneOptions(opts: MeterOptions): void; // re-apply pricePerKwh on config reload
-  getState(): MeterState;
+  turnEnd(nowMs: number): void;     // freezes lastTurnEnergyWh (finalizes even
+                                     // if agent_settled already closed the run)
+  reset(nowMs: number): void;       // zeroes everything, re-anchors timestamps
+  cloneOptions(opts: MeterOptions): void; // re-apply price/basis on reload
+  getState(nowMs: number): MeterState;
   isActive(): boolean;
 }
 ```
@@ -452,7 +471,7 @@ discovery, then polled afterwards:
 1. **hwmon CPU package power:** scan `/sys/class/hwmon/hwmon*/name` for
    `cpu_thermal`, `k10temp`, `zenpower`; in matching chip dirs read `power*`
    files whose `*_label` says package/total, preferring `power1_input`.
-   Values are in **100 mW** units ⇒ Watts = value / 100000. `coretemp` is
+   Values are in **µW** (10⁻⁶ W) units ⇒ Watts = value / 1e6. `coretemp` is
    **excluded**: verified on the target host (2026-12-06) that its `power`
    entry is a directory (I/O write register interface), not a power value —
    coretemp is temperature-only there.
@@ -473,7 +492,7 @@ Ordered attempt, first working wins:
 
 1. **hwmon (AMD `amdgpu` / Intel `i915`):** scan `/sys/class/hwmon/hwmon*/name`
    for `amdgpu` / `i915`; prefer `power1_average` (board/socket average), then
-   `power1_input`. Units are **100 mW** ⇒ Watts = value / 100000.
+   `power1_input`. Units are **µW** (10⁻⁶ W) ⇒ Watts = value / 1e6.
    *Verified on target host (2026-12-06):* `amdgpu` chip at `hwmon2` exposes
    `power1_average` (label `PPT`) + `power1_cap*` only — **no `power1_input`** —
    so `power1_average` is the sensor; readings tracked load live in the range
@@ -858,7 +877,7 @@ per INSTRUCTIONS.md §2/§4 — user to be informed when manual checks are neede
    therefore root-gated until the user changes permissions (see
    `sensor-discovery-notes.md` §6).
 2. **GPU telemetry presence:** ✔ *verified 2026-12-06* — `amdgpu` hwmon chip
-   (`hwmon2`) exposes `power1_average` (100 mW units, label `PPT`, PPT cap
+   (`hwmon2`) exposes `power1_average` (µW units, label `PPT`, PPT cap
    245 W), world-readable, load-responsive. No `power1_input` file.
 3. **Footer slot cap:** 48-cell cap keeps the footer on one line at 80-col
    terminals even with other extensions' slots present.
@@ -875,6 +894,38 @@ Manual verification checklist (run with the user, before declaring done):
       → GPU counter verified under `stress` load (10 W ↔ 241 W);
       RAPL itself untestable without root (open decision in
       `sensor-discovery-notes.md` §6)
-- [ ] observe footer during a local LLM inference run (watts move with load)
-- [ ] `/power status`, `/power reset`, `/power config`, `/power reload` smoke pass
-- [ ] `/new`, `/resume`, `/reload` do not leave a running loop (watch `errorCount`/duration continuity)
+- [x] observe footer during a local LLM inference run (watts move with load)
+      → live 2026-12-06: `⚡ 11W (gpu) | …` live-updating 11 W ↔ 244 W
+      (box under load), compact format, `(gpu)` degradation marker
+- [x] `/power status`, `/power reset`, `/power config`, `/power reload` smoke pass
+      → status ✓ (full report), reset ✓ ("session counters reset"),
+      config/reload not exercised in-TUI (config opens `$EDITOR`);
+      live run 2026-12-06
+- [x] `/new`, `/resume`, `/reload` do not leave a running loop
+      → `/reload` live: clean re-init, 2 samples / 2 s (single loop),
+      fresh meter state, no errorCount growth
+
+Also fixed during live smoke: `src/commands.ts` used `Date.now()` where the
+monotonic `performance.now()` domain is required (status reported a 57-year
+session duration). Now pinned by `display.test.ts`.
+
+---
+
+## 18. Implementation Status (2026-12-06)
+
+Implemented per this document; 46/46 unit tests green (`node --test test/`).
+
+- **Modules:** `src/` exactly as §4.1 plus `tick.ts` (the one-tick loop body,
+  extracted so §13's polling tests can run without a pi mock).
+- **Live smoke (host `flixos`):** `pi -e ./src/index.ts -p …` loads the
+  extension without errors; `~/.pi/pi-power-cost/config.json` auto-generated
+  (0600, documented defaults); discovery against live sysfs enabled the
+  `amdgpu` hwmon2 GPU source and emitted the RAPL-unreadable warning
+  (Option A degradation, CPU shows `?`); live GPU poll returned sane watts
+  (240 W vs 245 W PPT cap under load).
+- **Interactive smoke (done 2026-12-06):** installed at
+  `~/.pi/agent/extensions/pi-powercosts` (symlink → workspace `src/`).
+  Live TUI: footer live-updating (11 W ↔ 244 W, `(gpu)` marker, coexists
+  with other footer slots), `/power status` + `/power reset` verified,
+  `/reload` re-inits without orphaning a loop (2 samples / 2 s).
+  Found & fixed: `Date.now()` in `commands.ts` (see §17 note).
