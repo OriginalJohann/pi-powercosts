@@ -7,6 +7,10 @@
  * `session_start` and are torn down idempotently in `session_shutdown`.
  */
 
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { ConfigStore, DEFAULT_CONFIG, type Config } from "./config.ts";
@@ -16,15 +20,37 @@ import type { PowerSource } from "./sensors/types.ts";
 import { tickOnce } from "./tick.ts";
 import { createPowerCommand } from "./commands.ts";
 
+/**
+ * The extension's own install directory: wherever pi loaded this module
+ * from (auto-discovered dir, `pi -e`, or a copy). pi canonicalizes the
+ * extension path before import, so import.meta.url is the real location
+ * and the config file always sits next to the .ts sources.
+ */
+const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
+
 const FOOTER_SLOT = "power-cost";
 
 /** Minimal structural view of the ctx pi passes to handlers (§3.2). */
+interface TuiLike {
+  stop: () => void;
+  start: () => void;
+  requestRender: (force?: boolean) => void;
+}
 interface Ui {
   notify: (msg: string, kind?: string) => void;
   setStatus: (slot: string, text: string) => void;
+  custom: <T>(
+    factory: (
+      tui: TuiLike,
+      theme: unknown,
+      keybindings: unknown,
+      done: (result: T) => void,
+    ) => object,
+  ) => Promise<T>;
 }
 interface CtxLike {
   ui: Ui;
+  mode: string;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -111,7 +137,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     activeCtx = ctx as CtxLike;
     // 1) config: defaults on first run; invalid file ⇒ defaults + one warning.
-    const store = new ConfigStore();
+    const store = new ConfigStore(EXTENSION_DIR);
     try {
       config = await store.loadAndGenerateIfMissing();
     } catch (e) {
@@ -168,10 +194,58 @@ export default function (pi: ExtensionAPI) {
     get discovery() {
       return discovery ?? { cpu: [], gpu: [], warnings: [] };
     },
-    configStore: new ConfigStore(),
+    configStore: new ConfigStore(EXTENSION_DIR),
     ui: {
       notify: (msg: string, kind?: string) => activeCtx?.ui.notify(msg, kind),
       setStatus: (slot: string, text: string) => activeCtx?.ui.setStatus(slot, text),
+    },
+    get mode() {
+      return activeCtx?.mode ?? "print";
+    },
+    // Hand the terminal to the editor and wait for it (interactive-shell.ts
+    // pattern: tui.stop() → child owns the tty → tui.start()). Blocks until
+    // the editor exits; the pi TUI is restored afterwards.
+    openEditor: async (editor: string, args: string[]) => {
+      const ctx = activeCtx;
+      if (!ctx) throw new Error("no active session");
+      return await ctx.ui.custom<number | null>((tui, _theme, _kb, done) => {
+        tui.stop();
+        process.stdout.write("\x1b[2J\x1b[H"); // clear screen for the editor
+        let status: number | null = null;
+        let error: unknown = null;
+        try {
+          const r = spawnSync(editor, args, {
+            stdio: "inherit",
+            env: process.env,
+          });
+          status = r.status ?? null;
+        } catch (e) {
+          // Missing/unlaunchable binary (ENOENT): remember to rethrow so
+          // /power config can fall back to the file manager.
+          error = e;
+        } finally {
+          // The TUI is restored even on the error path: spawnSync throws
+          // synchronously before the child could own the terminal.
+          tui.start();
+          tui.requestRender(true);
+        }
+        if (error !== null) throw error;
+        done(status);
+        return { render: () => [], invalidate: () => {} };
+      });
+    },
+    // Fallback when no editor binary can be launched: the desktop file
+    // manager pointed at the config directory (xdg-open).
+    openFileManager: async (dir: string) => {
+      try {
+        const r = spawnSync("xdg-open", [dir], {
+          stdio: "ignore",
+          timeout: 5000,
+        });
+        return r.status === 0 ? 0 : 1;
+      } catch (e: unknown) {
+        return 1;
+      }
     },
     onConfigLoaded: async (cfg: Config) => {
       config = cfg;

@@ -10,12 +10,14 @@ and shows the live cost in the pi TUI footer.
 pi -e ./src/index.ts            # run pi with the extension
 /power                          # one-line summary + usage
 /power status                   # full diagnostic report (paths, errors)
-/power config                   # open tariff config in $EDITOR (auto-reload)
+/power config                   # open tariff config in the system default editor (auto-reload on save)
 /power reload                   # re-read config
 /power reset                    # zero session counters
 ```
 
-Config lives at `~/.pi/pi-power-cost/config.json` (created on first run):
+Config lives at `config.json` **inside the extension install directory**
+(`~/.pi/agent/extensions/pi-powercosts/config.json` when installed there;
+created on first run):
 `pricePerKwh`, `currency`, `pollIntervalMs`, `includeIdlePower`,
 `trackActiveTurns`, `displayFormat` (`compact` | `detailed`), plus optional
 `cpuSensorPath` / `gpuSensorPath` overrides.

@@ -1,5 +1,8 @@
 /**
- * ConfigStore — owns ~/.pi/pi-power-cost/config.json (architecture §8).
+ * ConfigStore — owns config.json inside the extension install dir (§8).
+ * The directory is injected (see constructor): index.ts passes the dir of
+ * its own module, so the file sits with the .ts sources at ~/.pi/agent/
+ * extensions/pi-powercosts/ (or wherever the extension lives).
  *
  *  - First run: file absent ⇒ documented defaults written atomically
  *    (temp file + rename, 0600) and returned.
@@ -9,7 +12,6 @@
  *  - No code execution from config anywhere: it is plain data.
  */
 
-import os from "node:os";
 import path from "node:path";
 
 export interface Config {
@@ -128,8 +130,14 @@ export function validateConfig(raw: unknown): ValidationResult {
 export class ConfigStore {
   readonly path: string;
 
-  constructor(home?: string) {
-    this.path = path.join(home ?? os.homedir(), ".pi", "pi-power-cost", "config.json");
+  /**
+   * config.json lives DIRECTLY inside `dir` — the extension install dir.
+   * `index.ts` passes `dirname(fileURLToPath(import.meta.url))` so the file
+   * always sits next to the .ts sources wherever pi installed the extension;
+   * tests pass a temp dir.
+   */
+  constructor(dir: string) {
+    this.path = path.join(dir, "config.json");
   }
 
   async loadAndGenerateIfMissing(): Promise<Config> {

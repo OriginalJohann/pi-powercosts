@@ -29,10 +29,10 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 |---|---|
 | `src/index.ts` | Extension factory (default export): wires pi lifecycle events → poll loop → footer; owns no business logic. Footer slot `power-cost` |
 | `src/tick.ts` | `tickOnce()` — one poll-loop tick as a pure testable function (§6.1): polls enabled sources, surfaces one-shot warnings, quarantined sources skipped, one footer per tick, loop-level fault isolation |
-| `src/config.ts` | `ConfigStore` for `~/.pi/pi-power-cost/config.json`: first-run defaults (atomic write, 0600), strict per-key validation (`validateConfig` with named reasons), `ConfigError` |
+| `src/config.ts` | `ConfigStore` for `config.json` in the extension install dir (dir injected via constructor; first run: defaults written atomically, 0600), strict per-key validation (`validateConfig` with named reasons), `ConfigError` |
 | `src/meter.ts` | `EnergyMeter`: µWh accumulation (rectangular rule over monotonic `performance.now()`), idle/active split, last-turn freeze, `cloneOptions()` for reload, null-tick invariants (no accrual, clock frozen, never NaN/Infinity) |
 | `src/display.ts` | `formatFooter` (compact/detailed, 48-cell cap, §9.2 degradation states), `formatStatusReport` (only place with technical detail), `formatNumber`/`formatWatts`/`formatEnergy`/`formatEnergyKwh`/`formatCost` (one number helper for all outputs) |
-| `src/commands.ts` | `/power [config\|reload\|reset\|status]` via `createPowerCommand()`; `/power config` spawns detached `$EDITOR` + mtime auto-reload; friendly catch-all (no stack traces) |
+| `src/commands.ts` | `/power [config\|reload\|reset\|status]` via `createPowerCommand()`; `/power config`: XDG-default → `$VISUAL` → `$EDITOR` → `vi` resolution, terminal hand-over via injected `openEditor` hook, file-manager fallback, mtime auto-reload on return; friendly catch-all (no stack traces) |
 | `src/sensors/types.ts` | `PowerReading`, `PowerSource` contract (incl. `consumeWarning()`), `DiscoveredSources` |
 | `src/sensors/discovery.ts` | Discovery: config override → auto-detect; probe-once; disabled sources never polled; per-class warnings |
 | `src/sensors/rapl.ts` | `RaplSource` (CPU): cumulative `energy_uj` delta→W, `BigInt`, wrap/reset discard + re-anchor + one warning, plausibility bound; `FileReadFn` (reused by hwmon) |
@@ -47,6 +47,7 @@ Workspace overview. Workspace root = this repository (`/Data/ai/pi-powercosts`).
 | `test/meter.test.ts` | Integration math, µWh precision, idle/active split, last-turn freeze, reset re-anchoring, null-tick invariants, cost-basis switching |
 | `test/rapl.test.ts` | Delta→W, wrap-around, reset-to-small, huge Δt (suspend), multi-zone sum, unreadable file |
 | `test/config.test.ts` | Defaults generation (0600), every invalid shape rejected with named reason, overrides, boundaries |
+| `test/commands.test.ts` | Editor resolution (XDG → `$VISUAL` → `$EDITOR` → `vi`), `/power config` flow: auto-reload on save, unchanged report, non-zero exit, file-manager fallback (ENOENT), non-TUI mode |
 | `test/display.test.ts` | Exact spec footer strings, 48-cell cap, degradation states, formatter helpers, status report shape |
 | `test/polling.test.ts` | Polling discipline: disabled never polled, 1 poll/source/tick, null-gap energy, source-less `n/a`, one-shot warnings, rejection safety |
 

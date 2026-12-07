@@ -113,7 +113,7 @@ come from pi lifecycle events, which fire identically regardless of provider
 │                                                                        │
 │  index.ts  (extension factory — wires everything, owns no logic)       │
 │   │                                                                     │
-│   ├── config.ts ─────── reads/writes ~/.pi/pi-power-cost/config.json   │
+│   ├── config.ts ─────── reads/writes config.json (extension install dir) │
 │   │        ConfigStore (atomic swap, reload, defaults-on-first-run)     │
 │   │                                                                     │
 │   ├── sensors/                                                             │
@@ -334,7 +334,7 @@ export interface Config {
 }
 
 export interface ConfigStore {
-  readonly path: string;                 // ~/.pi/pi-power-cost/config.json
+  readonly path: string;                 // <extension install dir>/config.json
   load(): Promise<Config>;              // validates; throws ConfigError
   loadAndGenerateIfMissing(): Promise<Config>; // writes documented defaults
   save(cfg: Config): Promise<void>;
@@ -612,8 +612,15 @@ Config interplay:
 
 ### 8.1 File & generation (R8)
 
-- Path: `~/.pi/pi-power-cost/config.json` (home dir from `os.homedir()`, honoring
-  `XDG_*`/`HOME` as-is; no custom env override in v1).
+- Path: `config.json` **inside the extension install directory** —
+  `~/.pi/agent/extensions/pi-powercosts/config.json` when installed there.
+  `index.ts` passes `dirname(fileURLToPath(import.meta.url))` to
+  `ConfigStore`, so the file always sits next to the `.ts` sources wherever
+  pi installed the extension. pi canonicalizes (`realpath`) the extension
+  path before import, so under a symlink install the file lands in the
+  real directory (visible through the symlink). The file is git-ignored
+  (`src/config.json` in `.gitignore`) — it holds per-user state (your
+  tariff), not code. No env override in v1.
 - First run (file absent): the extension writes the **documented default
   config** (JSON with comments is not valid JSON ⇒ the file is plain JSON, and
   the same content ships as `resources/config-defaults.md` documentation; the
@@ -701,13 +708,16 @@ subcommand. Unknown/empty args ⇒ inline usage line in the TUI (`notify`).
 | Command | Behavior |
 |---|---|
 | `/power` | usage + current session summary (one `notify`, no state change) |
-| `/power config` | Writes the config file if missing (documented defaults), then opens `$EDITOR` on it **detached** (spawn with `stdio: "ignore"` so pi's TUI doesn't hang waiting on the editor; `EDITOR` env, default `vi`). On pi's next tick after the user exits, the file's mtime is checked; changed ⇒ auto `reload` (see below) + `notify "config reloaded"`. No `wait` on the child: the editor may outlive the session. |
+| `/power config` | Writes the config file if missing (documented defaults), resolves the editor (**XDG desktop default** → `$VISUAL` → `$EDITOR` → `vi`), then hands the terminal to it: `ctx.ui.custom` → `tui.stop()` → `spawnSync(stdio: "inherit")` → `tui.start()` (the documented pi pattern for editors/pagers). If the editor binary cannot be launched (ENOENT), the config **directory** is opened in the desktop file manager (`xdg-open`) instead; in non-TUI modes the file manager is used directly. On editor exit the file's mtime is checked: changed ⇒ auto `reload` ("config saved"), unchanged ⇒ "config unchanged". |
 | `/power reload` | `configStore.load()`; on success: atomic swap of live config (new `Config` object; meter re-applies `pricePerKwh`/`includeIdlePower`/`trackActiveTurns` via `cloneOptions`), re-run discovery **only if** sensor-path keys changed, `notify "reloaded"` with the new tariff. On failure: keep live config, `notify` with friendly reason. |
 | `/power reset` | `meter.reset()`; re-anchors RAPL counters and timestamps (energy 0, cost 0, duration 0); `notify "session counters reset"`. Does **not** touch config. |
 | `/power status` | Multi-line report (`formatStatusReport`), shown via `notify` (long message) — includes: config path + effective values (tariff, currency, interval, modes); per-class sensor table: source id, kind, provenance path/tool, last watts, last error; energy: session total / active / idle / last turn (µWh→Wh/kWh), cost for both bases; session duration (h m s), sample count, tick cadence, gaps count since start; warnings list. |
 
-Command handlers never block the event loop; `/power config`'s editor spawn is
-the only subprocess the command path starts, and it is fully detached.
+Command handlers never block the event loop; `/power config` is the only
+subprocess the command path starts and, by design, it is **foreground**
+(the editor owns the terminal while pi's TUI is suspended via
+`tui.stop()`/`start()`, so it cannot be detached with `stdio: "ignore"`
+— that produced an invisible background editor).
 
 ---
 
@@ -836,13 +846,18 @@ local LLM inference) is the acceptance check.
 - **No code execution from config:** the config file is parsed as JSON; sensor
   paths are *file paths* (read as numbers), never exec'd. No `eval`, no
   `Function()`, no dynamic `import` of user content.
-- **Editor spawn:** `$EDITOR` from env is spawned **without shell** (argv
-  array, `$EDITOR` as program, config path as sole argument) per AGENTS.md §6
-  (no shell-string construction); if `$EDITOR` is unset, default `vi` with the
-  same argv discipline.
+- **Editor spawn:** editor resolved as XDG desktop default (`xdg-mime query
+  default text/plain`, fallback `xdg-settings get default-text-editor`), then
+  `$VISUAL` → `$EDITOR` → `vi`; spawned **without shell** (argv array, program
+  + config path as sole argument) per AGENTS.md §6 (no shell-string
+  construction). Fallback when unlaunchable: `xdg-open <config-dir>`
+  (desktop file manager), then a manual-open notice.
 - **Read-only sysfs:** the extension writes nothing under `/sys`; its only file
   write is its own config file (atomic temp+rename, 0600).
-- **NixOS compatibility:** no writes outside `$HOME`; no package installs;
+- **NixOS compatibility:** no package installs; the only file write is the
+  extension's own `config.json` inside its install directory (so install it
+  somewhere writable — a repo or `~/.pi/agent/extensions/`, not the read-
+  only `/nix/store`); no writes anywhere else;
   pure Node stdlib ⇒ runs from a NixOS-installed `pi` or `pi -e` without
   store modifications.
 - **Permissions:** needs only read access to RAPL/hwmon files. If a distro
@@ -881,8 +896,9 @@ per INSTRUCTIONS.md §2/§4 — user to be informed when manual checks are neede
    245 W), world-readable, load-responsive. No `power1_input` file.
 3. **Footer slot cap:** 48-cell cap keeps the footer on one line at 80-col
    terminals even with other extensions' slots present.
-4. **`$EDITOR` semantics:** user's `$EDITOR` accepts `path` as a single argv
-   argument (true for vi/nvim/emacs -f/xdg-based wrappers).
+4. **Editor semantics:** the resolved editor (XDG default, `$VISUAL` or
+   `$EDITOR`) accepts `path` as a single argv argument (true for
+   vi/nvim/emacs -f/xdg-based wrappers and GUI editors like geany).
 
 Manual verification checklist (run with the user, before declaring done):
 
@@ -899,8 +915,9 @@ Manual verification checklist (run with the user, before declaring done):
       (box under load), compact format, `(gpu)` degradation marker
 - [x] `/power status`, `/power reset`, `/power config`, `/power reload` smoke pass
       → status ✓ (full report), reset ✓ ("session counters reset"),
-      config/reload not exercised in-TUI (config opens `$EDITOR`);
-      live run 2026-12-06
+      config ✓ live 2026-12-07: opens the XDG default editor (geany) on the
+      config file, pi TUI suspends/restores cleanly, auto-reload on save;
+      reload ✓ (footer reflects new values)
 - [x] `/new`, `/resume`, `/reload` do not leave a running loop
       → `/reload` live: clean re-init, 2 samples / 2 s (single loop),
       fresh meter state, no errorCount growth
@@ -918,9 +935,10 @@ Implemented per this document; 46/46 unit tests green (`node --test test/`).
 - **Modules:** `src/` exactly as §4.1 plus `tick.ts` (the one-tick loop body,
   extracted so §13's polling tests can run without a pi mock).
 - **Live smoke (host `flixos`):** `pi -e ./src/index.ts -p …` loads the
-  extension without errors; `~/.pi/pi-power-cost/config.json` auto-generated
-  (0600, documented defaults); discovery against live sysfs enabled the
-  `amdgpu` hwmon2 GPU source and emitted the RAPL-unreadable warning
+  extension without errors; `config.json` (in the extension install dir)
+  auto-generated (0600, documented defaults); discovery against live sysfs
+  enabled the `amdgpu` hwmon2 GPU source and emitted the RAPL-unreadable
+  warning
   (Option A degradation, CPU shows `?`); live GPU poll returned sane watts
   (240 W vs 245 W PPT cap under load).
 - **Interactive smoke (done 2026-12-06):** installed at

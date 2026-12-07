@@ -7,3 +7,4 @@ vscode_shell.nix
 # Nix build artifacts (ad-hoc nix build/shell runs)
 result
 result-*
+src/config.json
