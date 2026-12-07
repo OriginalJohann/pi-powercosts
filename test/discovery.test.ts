@@ -54,12 +54,16 @@ test("override honored: RAPL source at exactly that path, no auto-detect reads",
   // The fake RAPL counter must be a plain integer (the hardened probe
   // rejects anything else).
   const fs = makeFs({
-    "/fake/energy_uj": "123456789",
-    // Decoys that must NOT be read: powercap / hwmon auto-detect targets.
-    "/sys/class/powercap/intel-rapl:0:0/energy_uj": "1",
+    "/sys/class/powercap/intel-rapl:0:0/energy_uj": "123456789",
+    // Decoy that must NOT be read: another RAPL zone (auto-detect target,
+    // must stay untouched by the override).
+    "/sys/class/powercap/intel-rapl:0:0:0/energy_uj": "1",
   });
   const d = await discoverSources(
-    { ...cfg, cpuSensorPath: "/fake/energy_uj" },
+    {
+      ...cfg,
+      cpuSensorPath: "/sys/class/powercap/intel-rapl:0:0/energy_uj",
+    },
     {
       read: fs.read,
       readdir: fs.readdir,
@@ -67,9 +71,82 @@ test("override honored: RAPL source at exactly that path, no auto-detect reads",
     },
   );
   assert.equal(d.cpu.length, 1);
-  assert.equal(d.cpu[0].provenance, "/fake/energy_uj");
+  assert.equal(d.cpu[0].provenance, "/sys/class/powercap/intel-rapl:0:0/energy_uj");
   // Short-circuit proof: powercap was never listed (no auto-detect reads).
   assert.deepEqual(fs.powercapCalls, []);
+});
+
+test("override honored: hwmon CPU power file ⇒ hwmon source in µW (audit F3)", async () => {
+  // The override class is chosen from the path: /sys/class/hwmon ⇒ an
+  // INSTANTANEOUS µW value read as-is (13.2 W), never a µJ counter delta.
+  const fs = makeFs({
+    "/sys/class/hwmon/hwmon7/power1_input": "13200000",
+  });
+  const d = await discoverSources(
+    {
+      ...cfg,
+      cpuSensorPath: "/sys/class/hwmon/hwmon7/power1_input",
+    },
+    { read: fs.read, readdir: fs.readdir, toolExists: async () => false },
+  );
+  assert.equal(d.cpu.length, 1);
+  assert.equal(d.cpu[0].kind, "hwmon");
+  assert.equal(d.cpu[0].sensorClass, "cpu");
+  const r = await d.cpu[0].poll(0);
+  assert.ok(r !== null);
+  assert.equal(r.watts, 13.2);
+});
+
+test("override honored: hwmon path unreadable ⇒ named warning, auto-detect runs (audit F3)", async () => {
+  const fs = makeFs(
+    {
+      "/sys/class/hwmon/hwmon7/power1_input": Object.assign(
+        new Error("no such file"),
+        { code: "ENOENT" },
+      ),
+      "/sys/class/powercap/intel-rapl:0:0/energy_uj": "999",
+    },
+    { "/sys/class/powercap": ["intel-rapl:0:0"] },
+  );
+  const d = await discoverSources(
+    {
+      ...cfg,
+      cpuSensorPath: "/sys/class/hwmon/hwmon7/power1_input",
+    },
+    { read: fs.read, readdir: fs.readdir, toolExists: async () => false },
+  );
+  assert.ok(
+    d.warnings.some(
+      (w) => w.includes("/sys/class/hwmon/hwmon7/power1_input") && w.includes("auto-detecting"),
+    ),
+  );
+  // Auto-detect still ran and won.
+  assert.equal(d.cpu[0].provenance, "/sys/class/powercap/intel-rapl:0:0/energy_uj");
+});
+
+test("override in an unknown location ⇒ named warning, auto-detect runs (audit F3)", async () => {
+  // Neither /sys/class/powercap nor /sys/class/hwmon: the file type is
+  // undecidable, so refuse loudly instead of guessing the unit.
+  const fs = makeFs(
+    {
+      "/elsewhere/power1_input": "13200000",
+      "/sys/class/powercap/intel-rapl:0:0/energy_uj": "999",
+    },
+    { "/sys/class/powercap": ["intel-rapl:0:0"] },
+  );
+  const d = await discoverSources(
+    {
+      ...cfg,
+      cpuSensorPath: "/elsewhere/power1_input",
+    },
+    { read: fs.read, readdir: fs.readdir, toolExists: async () => false },
+  );
+  assert.ok(
+    d.warnings.some(
+      (w) => w.includes("/elsewhere/power1_input") && w.includes("expected"),
+    ),
+  );
+  assert.equal(d.cpu[0].provenance, "/sys/class/powercap/intel-rapl:0:0/energy_uj");
 });
 
 test("override broken: warning naming the override, then auto-detect runs", async () => {

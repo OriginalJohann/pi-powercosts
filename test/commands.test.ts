@@ -236,8 +236,11 @@ test("config: non-TUI + no file manager → manual-open notice", async () => {
     });
     await createPowerCommand(deps)("config");
     assert.equal(opened.length, 0);
+    // Audit F6: the notice no longer names a resolved editor — in
+    // non-TUI modes the editor is never resolved (it would block on
+    // xdg tool spawns for no use).
     assert.ok(
-      notes.some((n) => /open .* manually/.test(n)),
+      notes.some((n) => /in your editor manually/.test(n)),
       `expected manual-open notice, got: ${notes.join(" | ")}`,
     );
   });

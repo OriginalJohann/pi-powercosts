@@ -153,10 +153,36 @@ test("one-shot warning is surfaced exactly once across ticks", async () => {
   assert.deepEqual(seen, ["simulated one-shot warning"]);
 });
 
-test("a quarantined (disabled) source is skipped by tickOnce", async () => {
+test("a source that always returns null still surfaces its warning once (audit F2)", async () => {
+  // A permanently failing source (null every tick) must still get its
+  // queued one-shot warning out — consumeWarning is reached on null
+  // readings, not only on successful polls.
+  const cpu = new FakeSource({
+    sensorClass: "cpu",
+    script: [null, null, null, null, null],
+    warnings: ["simulated failure warning"],
+  });
+  const meter = new EnergyMeter(meterOpts, 0);
+  const seen: string[] = [];
+  await runTicks(5, () =>
+    tickOnce({
+      sources: [cpu],
+      meter,
+      config: cfg,
+      degraded: false,
+      nowMs: 0,
+      onWarning: (w) => seen.push(w),
+      onFooter: () => {},
+    }),
+  );
+  assert.deepEqual(seen, ["simulated failure warning"]);
+});
+
+test("a session-disabled source is skipped by tickOnce", async () => {
   const cpu = new FakeSource({ sensorClass: "cpu", script: [100] });
   const gpu = new FakeSource({ sensorClass: "gpu", script: [200] });
-  (gpu as PowerSource & { disabled?: boolean }).disabled = true;
+  // `disabled` is part of the PowerSource contract (tool failure / teardown).
+  gpu.disabled = true;
   const meter = new EnergyMeter(meterOpts, 0);
   await runTicks(4, () =>
     tickOnce({
@@ -172,7 +198,7 @@ test("a quarantined (disabled) source is skipped by tickOnce", async () => {
   assert.equal(gpu.pollCount, 0);
 });
 
-test("poll() rejection never crashes the loop (defensive path)", async () => {
+test("poll() rejection never crashes the loop (tickOnce contract defense)", async () => {
   class ThrowingSource implements PowerSource {
     id = "throwing";
     label = "throwing";
@@ -193,7 +219,6 @@ test("poll() rejection never crashes the loop (defensive path)", async () => {
   }
   const bad = new ThrowingSource();
   const meter = new EnergyMeter(meterOpts, 0);
-  const throws: string[] = [];
   await assert.doesNotReject(
     runTicks(3, () =>
       tickOnce({
@@ -202,12 +227,13 @@ test("poll() rejection never crashes the loop (defensive path)", async () => {
         config: cfg,
         degraded: false,
         nowMs: 0,
-        onThrow: (_s, msg) => throws.push(msg),
         onFooter: () => {},
       }),
     ),
   );
-  assert.equal(bad.pollCount, 3);
-  assert.equal(throws.length, 3); // reported each tick; factory quarantines at 3
-  assert.ok(meter.getState(0).cost === 0);
+  // Contract defense (audit F5: unreachable in production sources, kept so a
+  // future source that does throw degrades exactly this way):
+  assert.equal(bad.pollCount, 3); // polled every tick, never fatal
+  assert.ok(bad.lastError?.includes("poll() threw")); // recorded for /power status
+  assert.ok(meter.getState(0).cost === 0); // tick dropped, state untouched
 });

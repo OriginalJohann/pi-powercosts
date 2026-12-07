@@ -4,7 +4,8 @@
  * The extension factory in index.ts calls this from its setInterval; tests
  * call it directly with FakeSources to assert the polling discipline:
  *  - only sources passed in are polled (disabled ones are never here);
- *  - poll() rejections never crash the loop; 3 consecutive ⇒ quarantine;
+ *  - poll() rejections (contract violation; unreachable in production
+ *    sources — they catch their own I/O) never crash the loop;
  *  - per-source one-shot warnings are surfaced exactly once;
  *  - meter + footer get one consistent state per tick.
  */
@@ -24,18 +25,16 @@ export interface TickDeps {
   nowMs: number;
   /** One-shot warnings land here (surfaced by the factory via ctx.ui). */
   onWarning?: (msg: string) => void;
-  /** Called for every source whose poll REJECTED THIS tick (defensive
-   * quarantine input; the contract says poll never throws). */
-  onThrow?: (source: PowerSource, message: string) => void;
   /** Called once with the footer string for this tick. */
   onFooter: (text: string) => void;
 }
 
 export async function tickOnce(deps: TickDeps): Promise<void> {
-  const { sources, meter, config, degraded, nowMs, onWarning, onThrow, onFooter } = deps;
+  const { sources, meter, config, degraded, nowMs, onWarning, onFooter } = deps;
   try {
-    // Quarantined (disabled) sources are never polled again (§12.3).
-    const active = sources.filter((s) => !(s as { disabled?: boolean }).disabled);
+    // Sources disabled for the session (tool failure, teardown) are never
+    // polled again (§12.3).
+    const active = sources.filter((s) => !s.disabled);
     const results = await Promise.allSettled(active.map((s) => s.poll(nowMs)));
 
     const cpuW: number[] = [];
@@ -43,13 +42,15 @@ export async function tickOnce(deps: TickDeps): Promise<void> {
     active.forEach((s, i) => {
       const r = results[i];
       if (r.status === "rejected") {
-        // Contract says poll() never throws; report it to the factory for
-        // defensive quarantine counting (§12.3).
-        const message = (r.reason as Error).message;
-        s.lastError = `poll() threw: ${message}`;
-        onThrow?.(s, message);
+        // Contract says poll() never throws (audit F5: every production
+        // source catches its own I/O, so this is unreachable in practice).
+        // Defensive degrade only: record and drop this source's tick.
+        s.lastError = `poll() threw: ${(r.reason as Error).message}`;
         return;
       }
+      // Surface a queued one-shot warning EVEN on a null reading: a
+      // permanently failing source otherwise never gets its warning out
+      // (consumeWarning was previously reached only on success; audit F2).
       const w = s.consumeWarning();
       if (w) onWarning?.(w);
       const reading = r.value;

@@ -127,9 +127,16 @@ function fmtDuration(ms: number): string {
 
 function sourceRow(src: PowerSource): string {
   const err = src.lastError ? ` — last error: ${src.lastError}` : "";
+  // A source with NO sample yet AND a recorded error is the "permanently
+  // failing" state (audit F2): show the error right where the sample would
+  // be, not only as a trailing suffix a user may not scroll to.
   const last =
-    src.lastWatts === null ? "no sample yet" : `last ${formatWatts(src.lastWatts)}`;
-  return `  ${src.label} [${src.kind}] ${src.provenance} — ${last}${err}`;
+    src.lastWatts === null
+      ? src.lastError
+        ? `no sample yet (last error: ${src.lastError})`
+        : "no sample yet"
+      : `last ${formatWatts(src.lastWatts)}${err}`;
+  return `  ${src.label} [${src.kind}] ${src.provenance} — ${last}`;
 }
 
 /**
@@ -172,13 +179,17 @@ export function formatStatusReport(
 
   lines.push("  energy:");
   lines.push(`    session total  ${formatEnergy(state.energyWh)} — ${formatCost(state.cost, cfg.currency)}`);
-  lines.push(
-    `    active only    ${formatEnergy(state.idle.activeEnergyWh)} — ${formatCost(state.costOtherBasis, cfg.currency)}`,
-  );
-  lines.push(`    idle only      ${formatEnergy(state.idle.idleEnergyWh)}`);
-  lines.push(
-    `    last turn      ${formatEnergy(state.lastTurnEnergyWh)}; in-flight turn ${formatEnergy(state.currentTurnEnergyWh)}`,
-  );
+  // trackActiveTurns gates REPORTING only (architecture §7.3): the meter
+  // always books the split (negligible cost), the flag hides the metrics.
+  if (cfg.trackActiveTurns) {
+    lines.push(
+      `    active only    ${formatEnergy(state.idle.activeEnergyWh)} — ${formatCost(state.costOtherBasis, cfg.currency)}`,
+    );
+    lines.push(`    idle only      ${formatEnergy(state.idle.idleEnergyWh)}`);
+    lines.push(
+      `    last turn      ${formatEnergy(state.lastTurnEnergyWh)}; in-flight turn ${formatEnergy(state.currentTurnEnergyWh)}`,
+    );
+  }
   lines.push(
     `  session ${fmtDuration(state.sessionDurationMs)}, ` +
       `${state.sampleCount} samples, ${state.gapCount} gap ticks, ` +

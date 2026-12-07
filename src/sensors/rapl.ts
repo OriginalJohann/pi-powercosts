@@ -94,8 +94,8 @@ export class RaplSource implements PowerSource {
       // Transient non-numeric reads ("", "N/A", a half-written file) are
       // handled exactly like a failed read (F3): no exception, no anchor
       // update, `lastError` set, poll ⇒ null. This keeps a good source from
-      // tripping the 3-strike quarantine over one bad kernel write, and
-      // mirrors HwmonPowerSource's finite/non-negative guard (parity).
+      // accumulating errors over one bad kernel write, and mirrors
+      // HwmonPowerSource's finite/non-negative guard (parity).
       const t = r.value.trim();
       if (!/^-?\d+$/.test(t)) {
         this.lastError =

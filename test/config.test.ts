@@ -126,6 +126,24 @@ test("invalid file on disk: load() throws ConfigError (caller falls back)", asyn
   });
 });
 
+test("invalid file on disk: loadAndGenerateIfMissing does NOT clobber it with defaults", async () => {
+  // Data-preservation branch: only a MISSING file gets defaults written;
+  // an invalid file must survive untouched on disk so the user can fix
+  // their own broken config (the caller falls back to defaults in memory).
+  const { writeFile, mkdir } = await import("node:fs/promises");
+  const broken = '{"pricePerKwh": "free", "currency": "€"}\n';
+  await withStore(async (store) => {
+    await mkdir(path.dirname(store.path), { recursive: true });
+    await writeFile(store.path, broken, "utf8");
+    await assert.rejects(store.loadAndGenerateIfMissing(), (e: Error) => {
+      assert.ok(e instanceof ConfigError);
+      assert.ok(e.message.includes("invalid"));
+      return true;
+    });
+    assert.equal(await readFile(store.path, "utf8"), broken);
+  });
+});
+
 test("save of an invalid config throws ConfigError (never writes)", async () => {
   await withStore(async (store) => {
     await assert.rejects(

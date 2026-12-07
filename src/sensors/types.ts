@@ -39,6 +39,9 @@ export interface PowerSource {
   readonly sensorClass: SensorClass;
   /** Path(s) or tool name behind this source — shown by /power status. */
   readonly provenance: string;
+  /** Set when a source has been disabled for the session (tool failure,
+   *  session teardown); such sources are skipped by the poll loop. */
+  disabled?: boolean;
   /** Last error (technical detail for /power status); null when healthy. */
   lastError: string | null;
   /** Last emitted watts (for /power status); null before first good poll. */

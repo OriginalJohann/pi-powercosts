@@ -186,13 +186,11 @@ export default function (pi: ExtensionAPI) {
   // --- per-session state ---------------------------------------------------
   // `seam` owns config + discovery + meter for the duration of a session
   // (fresh per session_start: §11.2 I2). The poll loop handle and the
-  // `inFlight`/quarantine bookkeeping stay in this closure.
+  // `inFlight` guard stay in this closure.
   let seam: ReloadSeam | null = null;
   let loop: ReturnType<typeof setInterval> | null = null;
   let inFlight = false;
   let activeCtx: CtxLike | null = null;
-  // consecutive-throw quarantine counters per source id (§12.3)
-  const throwCounts = new Map<string, number>();
 
   const allSources = (): PowerSource[] =>
     seam ? [...seam.discovery.cpu, ...seam.discovery.gpu] : [];
@@ -215,20 +213,6 @@ export default function (pi: ExtensionAPI) {
         degraded: all.length === 0,
         nowMs: now,
         onWarning: (msg) => activeCtx?.ui.notify(msg, "warning"),
-        onThrow: (src) => {
-          // 3 consecutive poll() rejections ⇒ quarantine the source for
-          // the session (§12.3).
-          const n = (throwCounts.get(src.id) ?? 0) + 1;
-          throwCounts.set(src.id, n);
-          if (n >= 3) {
-            src.close();
-            (src as { disabled?: boolean }).disabled = true;
-            activeCtx?.ui.notify(
-              `power source ${src.label} keeps failing and was disabled for this session; /power reload re-enables it.`,
-              "warning",
-            );
-          }
-        },
         onFooter: (text) => activeCtx?.ui.setStatus(FOOTER_SLOT, text),
       });
     } finally {
@@ -274,7 +258,6 @@ export default function (pi: ExtensionAPI) {
       }
     }
     inFlight = false;
-    throwCounts.clear();
   }
 
   // --- session lifecycle (§11.1) ------------------------------------------

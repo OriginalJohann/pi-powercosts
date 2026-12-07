@@ -155,21 +155,48 @@ async function discoverCpu(
   readdir: (d: string) => Promise<string[]>,
   warnings: string[],
 ): Promise<PowerSource[]> {
-  // 1) Override (R1/§6.4.5): points directly at an energy_uj (RAPL) file.
+  // 1) Override (R1/§6.4.5): the user points at THE file. The source CLASS
+  //    is chosen from the path (audit F3): a RAPL energy_uj is a CUMULATIVE
+  //    µJ counter (differenced by RaplSource); a hwmon powerN_* is an
+  //    INSTANTANEOUS µW value (read as-is by HwmonPowerSource). The old
+  //    code always built a RaplSource, so an hwmon power file (near-constant
+  //    value) silently yielded ≈ 0 W — a unit trap with no warning.
   if (cfg.cpuSensorPath) {
-    const probe = await probeFile(read, cfg.cpuSensorPath);
-    if (probe.ok) {
-      return [
-        new RaplSource({
-          paths: [cfg.cpuSensorPath],
-          provenance: cfg.cpuSensorPath,
-          read,
-        }),
-      ];
+    const p = cfg.cpuSensorPath;
+    if (p.startsWith("/sys/class/hwmon/")) {
+      const probe = await probeFile(read, p);
+      if (probe.ok) {
+        return [
+          new HwmonPowerSource({
+            paths: [p],
+            provenance: p,
+            sensorClass: "cpu",
+            read,
+          }),
+        ];
+      }
+      warnings.push(
+        `Configured CPU sensor path ${p} is not usable (${probe.reason}); auto-detecting instead.`,
+      );
+    } else if (p.startsWith("/sys/class/powercap/")) {
+      const probe = await probeFile(read, p);
+      if (probe.ok) {
+        return [
+          new RaplSource({
+            paths: [p],
+            provenance: p,
+            read,
+          }),
+        ];
+      }
+      warnings.push(
+        `Configured CPU sensor path ${p} is not usable (${probe.reason}); auto-detecting instead.`,
+      );
+    } else {
+      warnings.push(
+        `Configured CPU sensor path ${p} is not usable (expected a /sys/class/powercap …/energy_uj RAPL file or a /sys/class/hwmon powerN_* file); auto-detecting instead.`,
+      );
     }
-    warnings.push(
-      `Configured CPU sensor path ${cfg.cpuSensorPath} is not usable (${probe.reason}); auto-detecting instead.`,
-    );
   }
 
   // 2) RAPL auto-detect: /sys/class/powercap/intel-rapl:*/energy_uj.

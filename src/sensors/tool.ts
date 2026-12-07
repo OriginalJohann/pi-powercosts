@@ -32,8 +32,11 @@ export interface ToolPowerSourceOptions {
   label?: string;
   timeoutMs?: number;   // default 5000
   cadenceTicks?: number; // default 3
-  /** Extract total watts from tool stdout; null when unparseable. */
-  parseWatts?: (stdout: string) => number | null;
+  /** Extract total watts from tool stdout; null when unparseable.
+   *  Required (audit F7): a source without a parser would only spawn and
+   *  then null every reading — make the construction impossible instead
+   *  of letting it silently track nothing. */
+  parseWatts: (stdout: string) => number | null;
   spawn?: SpawnFn;      // dependency injection for unit tests
 }
 
@@ -79,7 +82,7 @@ export class ToolPowerSource implements PowerSource {
     this.label = opts.label ?? `tool ${this.sensorClass} power`;
     this.timeoutMs = opts.timeoutMs ?? 5000;
     this.cadence = opts.cadenceTicks ?? 3;
-    this.parse = opts.parseWatts ?? ToolPowerSource.parseDefault;
+    this.parse = opts.parseWatts;
     this.spawner = opts.spawn ?? defaultSpawn;
   }
 
@@ -159,12 +162,6 @@ export class ToolPowerSource implements PowerSource {
     this.disabled = true; // stop further spawns on session teardown
   }
 
-  /** Default parser: sum every "number" that looks like Watts (1..400). */
-  static parseDefault(_stdout: string): number | null {
-    // Tool-specific parsers are provided at discovery; a raw number scan is
-    // deliberately conservative.
-    return null;
-  }
 }
 
 /** Parse `nvidia-smi --query-gpu=power_readings_watts` CSV into total watts. */

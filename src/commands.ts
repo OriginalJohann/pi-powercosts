@@ -172,6 +172,24 @@ async function handleConfig(deps: PowerCommandDeps): Promise<void> {
     // else: invalid file — open it as-is; see note above.
   }
 
+  const configDir = dirname(deps.configStore.path);
+
+  if (deps.mode !== "tui") {
+    // No terminal available (print/RPC/JSON modes): try the desktop file
+    // manager, else report where the config lives. NOTE (audit F6): the
+    // editor is NOT resolved here — resolution spawns xdg tools (blocking,
+    // up to ~6 s) for a value this branch only used to name in a message.
+    deps.ui.notify(`opening file manager for ${configDir}…`, "info");
+    const fm = await deps.openFileManager(configDir);
+    if (fm !== 0) {
+      deps.ui.notify(
+        `no terminal available in ${deps.mode} mode and no file manager; open ${deps.configStore.path} in your editor manually.`,
+        "warning",
+      );
+    }
+    return;
+  }
+
   const editor = await resolveEditor();
   const { stat } = await import("node:fs/promises");
   let mtimeBefore: number;
@@ -179,22 +197,6 @@ async function handleConfig(deps: PowerCommandDeps): Promise<void> {
     mtimeBefore = (await stat(deps.configStore.path)).mtimeMs;
   } catch {
     mtimeBefore = 0;
-  }
-
-  const configDir = dirname(deps.configStore.path);
-
-  if (deps.mode !== "tui") {
-    // No terminal available (print/RPC/JSON modes): try the desktop file
-    // manager, else report where the config lives.
-    deps.ui.notify(`opening file manager for ${configDir}…`, "info");
-    const fm = await deps.openFileManager(configDir);
-    if (fm !== 0) {
-      deps.ui.notify(
-        `no terminal available in ${deps.mode} mode and no file manager; open ${deps.configStore.path} in ${editor} manually.`,
-        "warning",
-      );
-    }
-    return;
   }
 
   // Hand the terminal to the editor (blocks until it exits — index.ts

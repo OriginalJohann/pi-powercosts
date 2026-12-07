@@ -205,6 +205,58 @@ test("F5: per-class \"not detected\" lines replace the generic one", () => {
   assert.ok(!cpuOnlyReport.includes("no CPU sensor detected"));
 });
 
+test("status report: no-sample source shows its queued error inline (audit F2)", () => {
+  const m = meterAtSpecExample();
+  const state = m.getState(102 * 1000);
+  const dead = new FakeSource({ sensorClass: "cpu", script: [null] });
+  dead.lastError = "simulated: EACCES";
+  const live = new FakeSource({ sensorClass: "gpu", script: [200] });
+  const report = formatStatusReport(
+    state,
+    cfg,
+    { cpu: [dead], gpu: [live], warnings: [] },
+    102 * 1000,
+    "/x",
+  );
+  // The dead source (never sampled) names its error where the sample is.
+  assert.ok(report.includes("no sample yet (last error: simulated: EACCES)"));
+  // A healthy no-sample source stays plain.
+  const pristine = new FakeSource({ sensorClass: "gpu", script: [200] });
+  const pristineReport = formatStatusReport(
+    state,
+    cfg,
+    { cpu: [], gpu: [pristine], warnings: [] },
+    102 * 1000,
+    "/x",
+  );
+  assert.ok(pristineReport.includes("no sample yet"));
+  assert.ok(!pristineReport.includes("(last error:"));
+});
+
+test("status report: trackActiveTurns=false hides the extra metric lines (audit F1)", () => {
+  const m = meterAtSpecExample();
+  const state = m.getState(102 * 1000);
+  const discovery: DiscoveredSources = { cpu: [], gpu: [], warnings: [] };
+  const on = formatStatusReport(state, cfg, discovery, 102 * 1000, "/x");
+  assert.ok(on.includes("active only"));
+  assert.ok(on.includes("idle only"));
+  assert.ok(on.includes("last turn"));
+
+  const off = formatStatusReport(
+    state,
+    { ...cfg, trackActiveTurns: false },
+    discovery,
+    102 * 1000,
+    "/x",
+  );
+  assert.ok(!off.includes("active only"));
+  assert.ok(!off.includes("idle only"));
+  assert.ok(!off.includes("last turn"));
+  // Unconditional lines survive.
+  assert.ok(off.includes("session total"));
+  assert.ok(off.includes("samples"));
+});
+
 test("status report: live loop interval shown when it differs from config (F7)", () => {
   const m = meterAtSpecExample();
   const discovery: DiscoveredSources = { cpu: [], gpu: [], warnings: [] };
