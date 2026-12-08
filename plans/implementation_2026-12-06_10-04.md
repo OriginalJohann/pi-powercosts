@@ -1,3 +1,8 @@
+---
+type: plan
+updated: 2026-12-07
+---
+
 # Implementation of pi-powercosts extension
 
 Status: done (pending: interactive TUI footer smoke + commit confirmation)

@@ -1,3 +1,8 @@
+---
+type: plan
+updated: 2026-12-07
+---
+
 # Plan: Architecture Document for pi-powercosts
 
 Date: 2026-12-06 07:08

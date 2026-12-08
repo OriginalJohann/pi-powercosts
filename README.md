@@ -1,4 +1,12 @@
+---
+type: note
+updated: 2026-12-07
+tags: [agent, typescript]
+---
+
 # pi-powercosts
+
+Part of the **flosDevBox** hub repo: [github.com/OriginalJohann/flosDevBox](https://github.com/OriginalJohann/flosDevBox)
 
 `pi` coding agent extension: measures real-time CPU & GPU power (Linux
 sysfs, no root), integrates energy (Wh / kWh), prices it at your tariff,

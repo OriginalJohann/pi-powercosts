@@ -1,3 +1,8 @@
+---
+type: note
+updated: 2026-12-07
+---
+
 # Hardware Sensor Discovery Notes — host `flixos`
 
 Date: 2026-12-06. Method: read-only sysfs inspection + one `stress` load test

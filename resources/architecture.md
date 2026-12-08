@@ -1,3 +1,8 @@
+---
+type: note
+updated: 2026-12-07
+---
+
 # pi-powercosts — Architecture Document
 
 > Local LLM power & energy cost tracker extension for the `pi` coding agent (Linux).
@@ -107,38 +112,34 @@ come from pi lifecycle events, which fire identically regardless of provider
 
 ## 4. High-Level Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│ pi process (extension runtime)                                         │
-│                                                                        │
-│  index.ts  (extension factory — wires everything, owns no logic)       │
-│   │                                                                     │
-│   ├── config.ts ─────── reads/writes config.json (extension install dir) │
-│   │        ConfigStore (atomic swap, reload, defaults-on-first-run)     │
-│   │                                                                     │
-│   ├── sensors/                                                             │
-│   │   types.ts      PowerSource, Reading, SensorStatus (contracts)      │
-│   │   discovery.ts  find CPU/GPU sources (override → auto-detect order)  │
-│   │   rapl.ts       RAPL energy-counter source (J → W deltas)           │
-│   │   hwmon.ts      hwmon power-sensor source (instant W)               │
-│   │   tool.ts       rocm-smi / nvidia-smi fallback (spawn, cache only)  │
-│   │                                                                        │
-│   ├── meter.ts      EnergyMeter: W samples → Wh/kWh, idle/active split, │
-│   │                  cost in configured currency                          │
-│   │                                                                        │
-│   ├── display.ts    footer string formatting (compact | detailed),       │
-│   │                  degradation/hidden states                           │
-│   │                                                                        │
-│   ├── commands.ts   /power config|reload|reset|status                   │
-│   └── tick.ts       one poll-loop tick (pure fn; index.ts keeps state)   │
-│                                                                        │
-│  event bus: session_start / session_shutdown / agent_start /            │
-│             agent_settled / turn_start / turn_end                        │
-└─────────────────────────────────────────────────────────────────────────┘
-        │  async file reads (fs/promises)         │ spawn (fallback only)
-        ▼                                        ▼
-  /sys/class/powercap/... (RAPL)          rocm-smi / nvidia-smi (opt.)
-  /sys/class/hwmon/... (powerN_input)
+```mermaid
+flowchart TD
+  subgraph pi["pi process (extension runtime)"]
+    index["index.ts — extension factory (wires everything, owns no logic)"]
+    config["config.ts — ConfigStore: config.json (atomic swap, reload, defaults-on-first-run)"]
+    disc["sensors/discovery.ts — find CPU/GPU sources (override → auto-detect)"]
+    rapl["sensors/rapl.ts — RAPL energy-counter source (J → W deltas)"]
+    hwmon["sensors/hwmon.ts — hwmon power-sensor source (instant W)"]
+    tool["sensors/tool.ts — rocm-smi / nvidia-smi fallback (spawn, cache only)"]
+    meter["meter.ts — EnergyMeter: W → Wh/kWh, idle/active split, cost"]
+    display["display.ts — footer formatting (compact | detailed), degradation/hidden states"]
+    commands["commands.ts — /power config|reload|reset|status"]
+    tick["tick.ts — one poll-loop tick (pure fn; index.ts keeps state)"]
+  end
+  bus["event bus: session_start / session_shutdown / agent_start / agent_settled / turn_start / turn_end"]
+  raplfs["/sys/class/powercap/... (RAPL)"]
+  hwmonfs["/sys/class/hwmon/... (powerN_input)"]
+  smi["rocm-smi / nvidia-smi (optional)"]
+  index --> config & disc & meter & display & commands & tick
+  bus --> index
+  config --> tick
+  disc --> rapl & hwmon & tool
+  rapl & hwmon --> meter
+  meter --> display
+  commands --> config & tick
+  rapl -- "async file reads (fs/promises)" --> raplfs
+  hwmon -- "async file reads (fs/promises)" --> hwmonfs
+  tool -- "spawn (fallback only)" --> smi
 ```
 
 Data direction is strictly one-way: **sensors → meter → display**, with config as
