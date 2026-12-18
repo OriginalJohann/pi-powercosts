@@ -10,7 +10,8 @@ pi-powercosts/
 ├── AGENTS.md                        # Agent workflow rules (governs all work in this repo)
 ├── INSTRUCTIONS.md                  # Product requirements for the `pi-powercosts` extension
 ├── STRUCTURE.md                     # This file — keep updated when files are added/removed/changed
-├── README.md                        # Project readme (short usage)
+├── README.md                        # Project readme (usage/testing → HANDBOOK.html)
+├── HANDBOOK.html                  # User Handbook (usage, config, testing)
 ├── package.json                     # ESM package metadata + `test` script (`node --test test/`)
 ├── plans/                           # Plan files, one per task (`snake_case_YYYY-MM-DD_HH-MM.md`)
 │   ├── architecture_doc_2026-12-06_07-08.md   # Plan + decisions log for the architecture document task
